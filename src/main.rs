@@ -151,9 +151,14 @@ fn inventory(cli: &Cli) -> Result<Inventory> {
                 .args([
                     "eval",
                     "--json",
-                    &format!("{}#nixosConfigurations", cli.flake),
+                    &format!("{}#.", cli.flake),
                     "--apply",
-                    "builtins.mapAttrs (_: machine: machine.config.agensec.inventory or null)",
+                    r#"flake: {
+                      version = 1;
+                      hosts = builtins.mapAttrs (_: machine: machine.config.agensec.inventory or null)
+                        (flake.nixosConfigurations or {});
+                      collections = flake.agensecCollections or {};
+                    }"#,
                 ])
                 .stderr(std::process::Stdio::inherit())
                 .output()

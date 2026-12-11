@@ -828,6 +828,63 @@ fn collection_activation_uses_its_own_seed_and_the_member_host_identity() {
 }
 
 #[test]
+fn flake_collection_survives_without_hosts() {
+    let ws = Workspace::new();
+    let flake_master = age::pq::Identity::generate();
+    let host_master = age::pq::Identity::generate();
+    fs::write(
+        ws.path("master-a"),
+        flake_master.to_string().expose_secret(),
+    )
+    .unwrap();
+    let mut inventory = json!({
+        "version": 1,
+        "hosts": {},
+        "collections": {
+            "shared": {
+                "masterRecipients": [flake_master.to_public().to_string()],
+                "secrets": {"token": {"prompt": {}}}
+            }
+        }
+    });
+    let update = |inventory: &Value| {
+        fs::write(
+            ws.path("inventory.json"),
+            serde_json::to_vec(inventory).unwrap(),
+        )
+        .unwrap();
+        ws.run(&[
+            "--inventory",
+            "inventory.json",
+            "-i",
+            "master-a",
+            "update",
+            "--yes",
+        ]);
+    };
+    update(&inventory);
+    let seed_hash = ws.meta("collection-shared/seed")["payloadHash"].clone();
+    let token = "secrets/collection-shared/token.age";
+    let original = ws.plaintext(token, &flake_master).unwrap();
+
+    inventory["hosts"]["alpha"] = json!({
+        "hostname": "alpha",
+        "masterRecipients": [host_master.to_public().to_string()],
+        "identityName": "age",
+        "secrets": {"age": {"age": {}}},
+        "collections": {"shared": {"secrets": {}}}
+    });
+    update(&inventory);
+    assert_eq!(ws.plaintext(token, &host_master).unwrap(), original);
+
+    inventory["hosts"] = json!({});
+    update(&inventory);
+    assert_eq!(ws.plaintext(token, &flake_master).unwrap(), original);
+    assert!(ws.plaintext(token, &host_master).is_err());
+    assert_eq!(ws.meta("collection-shared/seed")["payloadHash"], seed_hash);
+}
+
+#[test]
 fn update_only_requires_identities_for_affected_files() {
     let ws = Workspace::new();
     let alpha = age::pq::Identity::generate();

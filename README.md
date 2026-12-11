@@ -23,6 +23,37 @@ Add Agensec as a flake input and include `agensec.nixosModules.default` in your 
 
 Point services at `config.agensec.secrets.<name>.path` to read a secret.
 
+### Collections without hosts
+
+Declare a collection in your configuration flake's outputs to manage its secrets
+before any hosts join and after the last host leaves.
+
+```nix
+agensecCollections.bootstrap = {
+  masterRecipients = [ "age1pq1…" ]; # Replace with your public age recipient.
+  secrets.api-token.prompt = { };
+};
+```
+
+The flake contributes its master recipients to the collection alongside the
+recipients of any host that declares a secret from the collection. Flake outputs
+are optional when hosts already declare the collection's secrets.
+
+```nix
+agensec.secrets.bootstrap-token = {
+  collection = "bootstrap";
+  name = "api-token";
+  generator.prompt = { };
+};
+```
+
+With this declaration, Agensec reads `collection-bootstrap/api-token.age` and
+installs it at `config.agensec.secrets.bootstrap-token.path` (by default
+`/run/secrets/bootstrap-token`). Templates use
+`config.agensec.placeholder.bootstrap-token`. Omit `name` when the repository and
+local names match. Omit `collection` for a host-local secret. All declarations
+of a given secret must use the same generator and options.
+
 ## Use
 
 Run these commands from your NixOS flake directory. On first setup, `update` opens your editor for the API token.

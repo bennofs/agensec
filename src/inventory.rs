@@ -43,10 +43,38 @@ struct CollectionDeclaration {
     secrets: Secrets,
 }
 
+type HostDeclarations = BTreeMap<String, Option<HostDeclaration>>;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FlakeCollectionDeclaration {
+    master_recipients: Vec<String>,
+    secrets: Secrets,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FlakeInventory {
+    version: u64,
+    hosts: HostDeclarations,
+    collections: BTreeMap<String, FlakeCollectionDeclaration>,
+}
+
+#[derive(Deserialize)]
+struct InventoryVersion {
+    #[serde(default)]
+    version: serde_json::Value,
+}
+
+enum Member {
+    Host(String),
+    Flake(Vec<String>),
+}
+
 pub struct ScopeConfig {
     pub id: ScopeId,
     pub secrets: Secrets,
-    pub members: BTreeSet<String>,
+    members: Vec<Member>,
 }
 
 pub struct Host {
@@ -63,13 +91,38 @@ pub struct Inventory {
 
 impl Inventory {
     pub fn parse(bytes: &[u8]) -> Result<Self> {
-        let declarations: BTreeMap<String, Option<HostDeclaration>> =
-            serde_json::from_slice(bytes)?;
+        let version: InventoryVersion = serde_json::from_slice(bytes)?;
+        let (hosts, collections) = if version.version.is_number() {
+            let flake: FlakeInventory = serde_json::from_slice(bytes)?;
+            ensure!(
+                flake.version == 1,
+                "unsupported inventory version {}",
+                flake.version
+            );
+            (flake.hosts, flake.collections)
+        } else {
+            (
+                serde_json::from_slice::<HostDeclarations>(bytes)?,
+                BTreeMap::new(),
+            )
+        };
         let mut inventory = Self::default();
-        for host in declarations.into_values().flatten() {
+        for (owner, declaration) in collections {
+            validate_recipients(&declaration.master_recipients)
+                .with_context(|| format!("flake collection {owner}"))?;
+            inventory.merge_collection(
+                owner,
+                Member::Flake(declaration.master_recipients),
+                declaration.secrets,
+            )?;
+        }
+        for host in hosts.into_values().flatten() {
             inventory.add_host(host)?;
         }
-        ensure!(!inventory.hosts.is_empty(), "no enabled hosts in inventory");
+        ensure!(
+            !inventory.hosts.is_empty() || !inventory.collections.is_empty(),
+            "no enabled hosts or declared collections in inventory"
+        );
         Ok(inventory)
     }
 
@@ -95,9 +148,14 @@ impl Inventory {
     ) -> Result<Vec<String>> {
         let mut recipients = BTreeSet::new();
         for member in &config.members {
-            let host = &self.hosts[member];
-            recipients.extend(host.masters.iter().cloned());
-            recipients.insert(public_key(host)?);
+            match member {
+                Member::Host(name) => {
+                    let host = &self.hosts[name];
+                    recipients.extend(host.masters.iter().cloned());
+                    recipients.insert(public_key(host)?);
+                }
+                Member::Flake(masters) => recipients.extend(masters.iter().cloned()),
+            }
         }
         Ok(recipients.into_iter().collect())
     }
@@ -105,13 +163,7 @@ impl Inventory {
     fn add_host(&mut self, host: HostDeclaration) -> Result<()> {
         let name = host.hostname;
         component(&name)?;
-        ensure!(
-            !host.master_recipients.is_empty(),
-            "host {name} needs a master recipient"
-        );
-        for recipient in &host.master_recipients {
-            envelope::recipient(recipient).context("invalid master recipient")?;
-        }
+        validate_recipients(&host.master_recipients).with_context(|| format!("host {name}"))?;
         ensure!(
             host.secrets
                 .get(&host.identity_name)
@@ -120,7 +172,7 @@ impl Inventory {
         );
         validate_secrets(&host.secrets)?;
         for (owner, declaration) in host.collections {
-            self.merge_collection(&name, owner, declaration)?;
+            self.merge_collection(owner, Member::Host(name.clone()), declaration.secrets)?;
         }
         let config = ScopeConfig {
             id: ScopeId {
@@ -128,7 +180,7 @@ impl Inventory {
                 owner: name.clone(),
             },
             secrets: host.secrets,
-            members: BTreeSet::from([name.clone()]),
+            members: vec![Member::Host(name.clone())],
         };
         let host = Host {
             config,
@@ -142,14 +194,9 @@ impl Inventory {
         Ok(())
     }
 
-    fn merge_collection(
-        &mut self,
-        member: &str,
-        owner: String,
-        declaration: CollectionDeclaration,
-    ) -> Result<()> {
+    fn merge_collection(&mut self, owner: String, member: Member, secrets: Secrets) -> Result<()> {
         component(&owner)?;
-        validate_secrets(&declaration.secrets)?;
+        validate_secrets(&secrets)?;
         let config = self
             .collections
             .entry(owner.clone())
@@ -159,10 +206,10 @@ impl Inventory {
                     owner,
                 },
                 secrets: Secrets::new(),
-                members: BTreeSet::new(),
+                members: Vec::new(),
             });
-        config.members.insert(member.to_owned());
-        for (key, generator) in declaration.secrets {
+        config.members.push(member);
+        for (key, generator) in secrets {
             if let Some(previous) = config.secrets.insert(key.clone(), generator.clone()) {
                 ensure!(
                     previous == generator,
@@ -173,6 +220,14 @@ impl Inventory {
         }
         Ok(())
     }
+}
+
+fn validate_recipients(recipients: &[String]) -> Result<()> {
+    ensure!(!recipients.is_empty(), "needs a master recipient");
+    for recipient in recipients {
+        envelope::recipient(recipient).context("invalid master recipient")?;
+    }
+    Ok(())
 }
 
 pub fn component(value: &str) -> Result<()> {

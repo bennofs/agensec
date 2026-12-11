@@ -26,18 +26,6 @@ let
   ];
   validComponent =
     name: builtins.stringLength name <= 100 && builtins.match "[A-Za-z0-9][A-Za-z0-9_.-]*" name != null;
-  validInstalledName = name: validComponent name && name != "rendered";
-  checkSecretNames =
-    secrets:
-    let
-      invalid = lib.filter (name: !validComponent name || lib.elem name reservedNames) (
-        lib.attrNames secrets
-      );
-    in
-    if invalid == [ ] then
-      secrets
-    else
-      throw "Reserved or invalid Agensec secret names: ${lib.concatStringsSep ", " invalid}";
   accessOptions = {
     owner = mkOption {
       type = types.str;
@@ -81,7 +69,6 @@ let
       inherit description;
       type = types.submodule { inherit options; };
     };
-  alias = collection: name: if collection == null then name else "collection-${collection}-${name}";
   secretFile =
     collection: name:
     if collection == null then "host-${host}/${name}" else "collection-${collection}/${name}";
@@ -104,84 +91,96 @@ let
     else
       throw "Agensec is missing ${name}.age in agensec.secretsDir. Run agensec update and add the encrypted file to your Nix configuration source.";
 
-  secretType =
-    collection:
-    types.submodule (
-      { name, config, ... }: {
-        options = accessOptions // {
-          path = pathOption;
-          meta = mkOption {
-            type = types.attrsOf types.anything;
-            readOnly = true;
-            description = "Public metadata recorded by agensec update, or an empty attribute set before publication.";
-          };
-          changeTrigger = changeTriggerOption;
-          install = mkOption {
-            type = types.bool;
-            default = true;
-            description = "Install this secret into the runtime generation. Disable for installer-only secrets.";
-          };
-          neededForUsers = mkOption {
-            type = types.bool;
-            default = false;
-            description = "Install before user creation with root-only access.";
-          };
-          generator = mkOption {
-            description = "Deterministic generator or editor-backed prompt.";
-            type = types.attrTag {
-              prompt = generatorTag "Externally supplied content." { };
-              bytes = generatorTag "Raw bytes." { inherit generation entropyBytes; };
-              hex = generatorTag "Hex-encoded bytes." { inherit generation entropyBytes; };
-              base64 = generatorTag "Base64-encoded bytes." { inherit generation entropyBytes; };
-              password = generatorTag "Alphanumeric password." {
-                inherit generation;
-                length = mkOption {
-                  type = types.ints.between 1 1048576;
-                  default = 32;
-                  description = "Number of characters.";
-                };
+  secretType = types.submodule (
+    { name, config, ... }:
+    let
+      relative = secretFile config.collection config.name;
+    in
+    {
+      options = accessOptions // {
+        name = mkOption {
+          type = types.str;
+          default = name;
+          description = "Secret name in the repository. Defaults to the attribute name.";
+        };
+        collection = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+          description = "Shared collection to read the secret from. Null selects the host-local repository.";
+        };
+        path = pathOption;
+        meta = mkOption {
+          type = types.attrsOf types.anything;
+          readOnly = true;
+          description = "Public metadata recorded by agensec update, or an empty attribute set before publication.";
+        };
+        changeTrigger = changeTriggerOption;
+        install = mkOption {
+          type = types.bool;
+          default = true;
+          description = "Install this secret into the runtime generation. Disable for installer-only secrets.";
+        };
+        neededForUsers = mkOption {
+          type = types.bool;
+          default = false;
+          description = "Install before user creation with root-only access.";
+        };
+        generator = mkOption {
+          description = "Deterministic generator or editor-backed prompt.";
+          type = types.attrTag {
+            prompt = generatorTag "Externally supplied content." { };
+            bytes = generatorTag "Raw bytes." { inherit generation entropyBytes; };
+            hex = generatorTag "Hex-encoded bytes." { inherit generation entropyBytes; };
+            base64 = generatorTag "Base64-encoded bytes." { inherit generation entropyBytes; };
+            password = generatorTag "Alphanumeric password." {
+              inherit generation;
+              length = mkOption {
+                type = types.ints.between 1 1048576;
+                default = 32;
+                description = "Number of characters.";
               };
-              ed25519-ssh = generatorTag "Ed25519 SSH key pair." { inherit generation; };
-              ecdsa-ssh = generatorTag "ECDSA SSH key pair." { inherit generation; };
-              rsa-ssh = generatorTag "RSA SSH key pair." { inherit generation; };
-              x25519-wg = generatorTag "WireGuard key pair." { inherit generation; };
-              age = generatorTag "Hybrid post-quantum age identity." { inherit generation; };
             };
-            default.password = { };
+            ed25519-ssh = generatorTag "Ed25519 SSH key pair." { inherit generation; };
+            ecdsa-ssh = generatorTag "ECDSA SSH key pair." { inherit generation; };
+            rsa-ssh = generatorTag "RSA SSH key pair." { inherit generation; };
+            x25519-wg = generatorTag "WireGuard key pair." { inherit generation; };
+            age = generatorTag "Hybrid post-quantum age identity." { inherit generation; };
           };
+          default.password = { };
         };
-        config = {
-          path = "${
-            if config.neededForUsers then cfg.usersPath else cfg.secretsPath
-          }/${alias collection name}";
-          meta = metadataFor (secretFile collection name);
-          changeTrigger = pkgs.writeText "${name}-change-trigger" (
-            builtins.toJSON (
-              {
-                inherit (config) generator;
-                relative = secretFile collection name;
-              }
-              // lib.optionalAttrs (config.meta ? payloadHash) { inherit (config.meta) payloadHash; }
-            )
-          );
-        };
-      }
-    );
-  entries =
-    collection: secrets:
-    lib.mapAttrsToList (name: secret: {
-      inherit name collection secret;
-      key = alias collection name;
-      relative = secretFile collection name;
-    }) secrets;
-  allDeclarations =
-    entries null cfg.secrets
-    ++ lib.concatLists (
-      lib.mapAttrsToList (name: collection: entries name collection.secrets) cfg.collections
-    );
-  declarations = lib.filter (entry: entry.secret.install) allDeclarations;
-  named = builtins.listToAttrs (map (entry: lib.nameValuePair entry.key entry) declarations);
-  hasEarly = lib.any (entry: entry.secret.neededForUsers) declarations;
+      };
+      config = {
+        path = "${if config.neededForUsers then cfg.usersPath else cfg.secretsPath}/${name}";
+        meta = metadataFor relative;
+        changeTrigger = pkgs.writeText "${name}-change-trigger" (
+          builtins.toJSON (
+            {
+              inherit (config) generator;
+              inherit relative;
+            }
+            // lib.optionalAttrs (config.meta ? payloadHash) { inherit (config.meta) payloadHash; }
+          )
+        );
+      };
+    }
+  );
+  declarations = lib.filterAttrs (_: secret: secret.install) cfg.secrets;
+  hasEarly = lib.any (secret: secret.neededForUsers) (lib.attrValues declarations);
+  collectionSecrets = lib.groupBy (secret: secret.collection) (
+    lib.filter (secret: secret.collection != null) (lib.attrValues cfg.secrets)
+  );
+  inventorySecrets =
+    secrets:
+    lib.mapAttrs (
+      name: definitions:
+      let
+        generators = lib.unique (map (secret: secret.generator) definitions);
+      in
+      if lib.length generators == 1 then
+        lib.head generators
+      else
+        throw "Conflicting Agensec generators for ${secretFile (lib.head definitions).collection name}"
+    ) (lib.groupBy (secret: secret.name) secrets);
   templates = lib.mapAttrs (name: template: {
     inherit (template)
       content
@@ -205,27 +204,27 @@ let
         ;
       inherit templates;
       secrets = lib.mapAttrs (
-        _: entry:
+        _: secret:
         let
-          prompt = entry.secret.generator ? prompt;
+          prompt = secret.generator ? prompt;
         in
         {
-          inherit (entry) name collection;
-          inherit (entry.secret)
+          inherit (secret) name collection;
+          inherit (secret)
             generator
             owner
             group
             mode
             neededForUsers
             ;
-          source = if prompt then sourceFor entry.relative else null;
+          source = if prompt then sourceFor (secretFile secret.collection secret.name) else null;
           encryptedSeed =
-            if entry.collection == null || prompt then
+            if secret.collection == null || prompt then
               null
             else
-              sourceFor (secretFile entry.collection seedName);
+              sourceFor (secretFile secret.collection seedName);
         }
-      ) named;
+      ) declarations;
     }
   );
   sysusers = config.systemd.sysusers.enable;
@@ -301,28 +300,9 @@ in
         description = "Stable path to the early secret generation.";
       };
       secrets = mkOption {
-        type = types.attrsOf (secretType null);
-        apply = checkSecretNames;
+        type = types.attrsOf secretType;
         default = { };
-        description = "Host-local secrets.";
-      };
-      collections = mkOption {
-        type = types.attrsOf (
-          types.submodule (
-            { name, ... }: {
-              options = {
-                secrets = mkOption {
-                  type = types.attrsOf (secretType name);
-                  apply = checkSecretNames;
-                  default = { };
-                  description = "Shared secrets to install for this collection member.";
-                };
-              };
-            }
-          )
-        );
-        default = { };
-        description = "Collections to which this host belongs.";
+        description = "Host-local and shared secrets, keyed by their local names.";
       };
       templates = mkOption {
         type = types.attrsOf (
@@ -341,7 +321,7 @@ in
                 changeTrigger = pkgs.writeText "agensec-template-${name}-change-trigger" (
                   builtins.toJSON {
                     inherit (templates.${name}) content;
-                    secrets = lib.mapAttrs (key: _: named.${key}.secret.changeTrigger) templates.${name}.placeholders;
+                    secrets = lib.mapAttrs (key: _: declarations.${key}.changeTrigger) templates.${name}.placeholders;
                   }
                 );
               };
@@ -354,8 +334,8 @@ in
       placeholder = mkOption {
         type = types.attrsOf types.str;
         readOnly = true;
-        default = lib.mapAttrs (name: _: "<AGENSEC:${builtins.hashString "sha256" name}>") named;
-        description = "Template placeholders keyed by local name or collection-COLLECTION-SECRET.";
+        default = lib.mapAttrs (name: _: "<AGENSEC:${builtins.hashString "sha256" name}>") declarations;
+        description = "Template placeholders keyed by local secret name.";
       };
       inventory = mkOption {
         type = types.raw;
@@ -371,10 +351,10 @@ in
               secrets = {
                 ${hostIdentity.name} = hostIdentity.generator;
               }
-              // lib.mapAttrs (_: secret: secret.generator) cfg.secrets;
-              collections = lib.mapAttrs (_: collection: {
-                secrets = lib.mapAttrs (_: secret: secret.generator) collection.secrets;
-              }) cfg.collections;
+              // inventorySecrets (lib.filter (secret: secret.collection == null) (lib.attrValues cfg.secrets));
+              collections = lib.mapAttrs (_: secrets: {
+                secrets = inventorySecrets secrets;
+              }) collectionSecrets;
             };
         description = "Public inventory consumed by the Agensec CLI.";
       };
@@ -402,25 +382,22 @@ in
         }
         {
           assertion =
-            lib.all validInstalledName (lib.attrNames named)
-            && lib.all validComponent (lib.attrNames cfg.templates ++ lib.attrNames cfg.collections)
-            && lib.length declarations == lib.length (lib.attrNames named);
-          message = "Agensec secret and template names must be safe and secret aliases unique.";
+            lib.all validComponent (lib.attrNames cfg.secrets ++ lib.attrNames cfg.templates)
+            && !(declarations ? rendered);
+          message = "Agensec local secret and template names must be safe, and installed secret names cannot be rendered.";
         }
         {
           assertion = !hasEarly || !sysusers || config.users.mutableUsers;
           message = "Agensec neededForUsers with systemd-sysusers requires users.mutableUsers.";
         }
       ]
-      ++ map (entry: {
+      ++ lib.mapAttrsToList (name: secret: {
         assertion =
-          !entry.secret.neededForUsers
+          !secret.neededForUsers
           || (
-            entry.secret.owner == "root"
-            && entry.secret.group == "root"
-            && builtins.match "0?[0-7]00" entry.secret.mode != null
+            secret.owner == "root" && secret.group == "root" && builtins.match "0?[0-7]00" secret.mode != null
           );
-        message = "Agensec early secret ${entry.key} must be root-only.";
+        message = "Agensec early secret ${name} must be root-only.";
       }) declarations;
       environment.systemPackages = [ cfg.package ];
       systemd.services.agensec-secrets = mkUnit "${bin} activate ${manifest}" // {
