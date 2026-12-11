@@ -39,7 +39,14 @@ On first install, provision the exported seed as the root-only file `/var/lib/ag
 agensec -i /secure/master.agekey edit secrets/host-alpha/api-token.age
 ```
 
-By default, `update`, `edit`, and `export` use the age identity at
-`$XDG_CONFIG_HOME/agensec/identity.txt`, with `~/.config/agensec/identity.txt`
-as the default when `XDG_CONFIG_HOME` is unset, empty, or relative. Pass one
-or more `-i` options to use other identity files.
+By default, `update`, `edit`, and `export` look for
+`$XDG_CONFIG_HOME/agensec/identity.age`. When `XDG_CONFIG_HOME` is unset, empty,
+or relative, the default is `~/.config/agensec/identity.age`. If `identity.age`
+is missing, agensec looks for `identity.txt` in the same directory. Pass one or
+more `-i` options to select other identity files.
+
+Agensec supports plaintext identity files and passphrase-encrypted age identity
+files in binary or armored format. It prompts for the passphrase when loading an
+encrypted identity. To supply it via a command, set `AGENSEC_PASSWORD_CMD` to a
+shell command that prints the passphrase to stdout and exits successfully.
+Agensec removes a single trailing newline (LF or CRLF).

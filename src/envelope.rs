@@ -2,11 +2,17 @@ use std::{
     cell::RefCell,
     env,
     fs::File,
-    io::{self, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
+    process::{Command, Stdio},
 };
 
-use age::{DecryptError, Identity, Recipient, cli_common::UiCallbacks, secrecy::ExposeSecret};
+use age::{
+    DecryptError, Identity, Recipient,
+    armor::ArmoredReader,
+    cli_common::{UiCallbacks, read_secret},
+    secrecy::{ExposeSecret, SecretString},
+};
 use age_core::{
     format::{FileKey, Stanza, grease_the_joint, write::age_stanza},
     primitives::hkdf_into,
@@ -21,23 +27,84 @@ const MAGIC: &[u8] = b"age-encryption.org/v1\n";
 pub type Identities = Vec<Box<dyn Identity + Send + Sync>>;
 
 pub fn identities(paths: &[PathBuf]) -> Result<Identities> {
-    let default_path = paths.is_empty().then(default_identity_path).flatten();
+    let default_paths = paths.is_empty().then(default_identity_paths).flatten();
     let mut identities = Vec::new();
-    for path in paths.iter().chain(default_path.iter()) {
+    for path in paths.iter().chain(default_paths.iter().flatten()) {
         let file = match File::open(path) {
             Err(error) if paths.is_empty() && error.kind() == io::ErrorKind::NotFound => continue,
             result => result.with_context(|| format!("opening {}", path.display()))?,
         };
         identities.extend(
-            age::IdentityFile::from_buffer(io::BufReader::new(file))?
-                .with_callbacks(UiCallbacks)
-                .into_identities()?,
+            read_identities(file, path)
+                .with_context(|| format!("loading identity file {}", path.display()))?,
         );
+        if paths.is_empty() {
+            break;
+        }
     }
     Ok(identities)
 }
 
-fn default_identity_path() -> Option<PathBuf> {
+fn read_identities(file: File, path: &Path) -> Result<Identities> {
+    let mut reader = BufReader::new(file);
+    let prefix = reader.fill_buf()?;
+    let identity_file = if prefix.starts_with(b"age-encryption.org/")
+        || prefix.starts_with(b"-----BEGIN AGE ENCRYPTED FILE-----")
+    {
+        let decryptor = age::Decryptor::new_buffered(ArmoredReader::new(reader))?;
+        ensure!(
+            decryptor.is_scrypt(),
+            "expected a passphrase-encrypted age identity"
+        );
+        let identity = age::scrypt::Identity::new(identity_password(path)?);
+        let plaintext = decryptor
+            .decrypt([&identity as &dyn Identity].into_iter())
+            .context("unlocking encrypted age identity")?;
+        age::IdentityFile::from_buffer(BufReader::new(plaintext))?
+    } else {
+        age::IdentityFile::from_buffer(reader)?
+    };
+    Ok(identity_file
+        .with_callbacks(UiCallbacks)
+        .into_identities()?)
+}
+
+fn identity_password(path: &Path) -> Result<SecretString> {
+    let Some(command) = env::var_os("AGENSEC_PASSWORD_CMD") else {
+        return read_secret(
+            &format!("Enter passphrase for {}", path.display()),
+            "Passphrase",
+            None,
+        )
+        .map_err(|error| anyhow!("reading identity passphrase: {error}"));
+    };
+
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .stderr(Stdio::null())
+        .output()
+        .context("running AGENSEC_PASSWORD_CMD")?;
+    let stdout = Zeroizing::new(output.stdout);
+    ensure!(
+        output.status.success(),
+        "AGENSEC_PASSWORD_CMD failed ({})",
+        output.status
+    );
+    let password =
+        std::str::from_utf8(&stdout).context("AGENSEC_PASSWORD_CMD returned invalid UTF-8")?;
+    let password = password
+        .strip_suffix("\r\n")
+        .or_else(|| password.strip_suffix('\n'))
+        .unwrap_or(password);
+    ensure!(
+        !password.is_empty(),
+        "AGENSEC_PASSWORD_CMD returned an empty passphrase"
+    );
+    Ok(SecretString::from(password))
+}
+
+fn default_identity_paths() -> Option<[PathBuf; 2]> {
     env::var_os("XDG_CONFIG_HOME")
         .filter(|dir| Path::new(dir).is_absolute())
         .map(PathBuf::from)
@@ -46,7 +113,12 @@ fn default_identity_path() -> Option<PathBuf> {
                 .filter(|dir| Path::new(dir).is_absolute())
                 .map(|dir| PathBuf::from(dir).join(".config"))
         })
-        .map(|dir| dir.join("agensec/identity.txt"))
+        .map(|dir| {
+            [
+                dir.join("agensec/identity.age"),
+                dir.join("agensec/identity.txt"),
+            ]
+        })
 }
 
 pub fn recipient(value: &str) -> Result<Box<dyn Recipient>> {

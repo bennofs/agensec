@@ -246,6 +246,50 @@ fn host_and_collection_lifecycle() {
             .unwrap(),
     );
     assert_eq!(fallback_seed, default_seed);
+    let encrypted_path = ws.path(".config/agensec/identity.age");
+    let password = " test passphrase ";
+    let mut recipient = age::scrypt::Recipient::new(password.into());
+    recipient.set_work_factor(2);
+    let identity = master_a.to_string();
+    for format in [age::armor::Format::Binary, age::armor::Format::AsciiArmor] {
+        let output = age::armor::ArmoredWriter::wrap_output(
+            fs::File::create(&encrypted_path).unwrap(),
+            format,
+        )
+        .unwrap();
+        let mut writer =
+            age::Encryptor::with_recipients([&recipient as &dyn age::Recipient].into_iter())
+                .unwrap()
+                .wrap_output(output)
+                .unwrap();
+        writer
+            .write_all(identity.expose_secret().as_bytes())
+            .unwrap();
+        writer.finish().unwrap().finish().unwrap();
+
+        let unlocked_seed = success(
+            ws.command(&export)
+                .env_remove("XDG_CONFIG_HOME")
+                .env("HOME", ws.root.path())
+                .env(
+                    "AGENSEC_PASSWORD_CMD",
+                    format!("printf '%s\\r\\n' '{password}'"),
+                )
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(unlocked_seed, default_seed);
+    }
+    let failed_unlock = ws
+        .command(&export)
+        .env("XDG_CONFIG_HOME", ws.path(".config"))
+        .env("AGENSEC_PASSWORD_CMD", "printf sensitive; exit 42")
+        .output()
+        .unwrap();
+    assert!(!failed_unlock.status.success());
+    let error = String::from_utf8_lossy(&failed_unlock.stderr);
+    assert!(error.contains("AGENSEC_PASSWORD_CMD failed"));
+    assert!(!error.contains("sensitive"));
     let explicit = ws
         .command(&["-i", "master-b"])
         .args(export)

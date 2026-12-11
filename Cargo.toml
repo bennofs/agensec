@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-age = { version = "0.13", default-features = false, features = ["cli-common", "plugin"] }
+age = { version = "0.13", default-features = false, features = ["armor", "cli-common", "plugin"] }
 age-core = "0.13"
 anyhow = "1"
 base64 = "0.22"
