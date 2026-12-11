@@ -23,16 +23,11 @@ pub struct Manifest {
     runtime_dir: PathBuf,
     secrets_path: PathBuf,
     users_path: PathBuf,
-    #[serde(default = "default_keep_generations")]
     keep_generations: usize,
     identity_name: String,
     identity_generator: Generator,
     secrets: BTreeMap<String, Secret>,
     templates: BTreeMap<String, Template>,
-}
-
-fn default_keep_generations() -> usize {
-    2
 }
 
 #[derive(Deserialize)]

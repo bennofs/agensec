@@ -60,12 +60,6 @@ struct FlakeInventory {
     collections: BTreeMap<String, FlakeCollectionDeclaration>,
 }
 
-#[derive(Deserialize)]
-struct InventoryVersion {
-    #[serde(default)]
-    version: serde_json::Value,
-}
-
 enum Member {
     Host(String),
     Flake(Vec<String>),
@@ -91,21 +85,12 @@ pub struct Inventory {
 
 impl Inventory {
     pub fn parse(bytes: &[u8]) -> Result<Self> {
-        let version: InventoryVersion = serde_json::from_slice(bytes)?;
-        let (hosts, collections) = if version.version.is_number() {
-            let flake: FlakeInventory = serde_json::from_slice(bytes)?;
-            ensure!(
-                flake.version == 1,
-                "unsupported inventory version {}",
-                flake.version
-            );
-            (flake.hosts, flake.collections)
-        } else {
-            (
-                serde_json::from_slice::<HostDeclarations>(bytes)?,
-                BTreeMap::new(),
-            )
-        };
+        let FlakeInventory {
+            version,
+            hosts,
+            collections,
+        } = serde_json::from_slice(bytes)?;
+        ensure!(version == 1, "unsupported inventory version {version}");
         let mut inventory = Self::default();
         for (owner, declaration) in collections {
             validate_recipients(&declaration.master_recipients)

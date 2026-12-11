@@ -128,7 +128,8 @@ printf 'initial external secret' > "$1"
         }
         fs::write(
             self.path("inventory.json"),
-            serde_json::to_vec(&inventory).unwrap(),
+            serde_json::to_vec(&json!({"version": 1, "hosts": inventory, "collections": {}}))
+                .unwrap(),
         )
         .unwrap();
     }
@@ -504,7 +505,7 @@ fn host_and_collection_lifecycle() {
         fs::read(ws.path("secrets/collection-shared/api-key.age")).unwrap()
     );
     assert!(!ws.path("secrets/host-beta-west").exists());
-    ws.admin(&["update", "--accept-recipient-changes"]);
+    ws.admin(&["update", "--yes"]);
     assert_eq!(ws.payload("collection-shared/seed"), seed_payload);
     assert_eq!(ws.payload("collection-shared/api-key"), api_payload);
     assert_eq!(ws.public("collection-shared/vpn"), public);
@@ -547,7 +548,7 @@ fn host_and_collection_lifecycle() {
 
     inventory.as_object_mut().unwrap().remove("beta");
     ws.inventory(&inventory);
-    ws.admin(&["update", "--accept-recipient-changes"]);
+    ws.admin(&["update", "--yes"]);
     assert_eq!(ws.payload("collection-shared/api-key"), rotated_payload);
     assert!(
         ws.plaintext("secrets/collection-shared/api-key.age", &master_b)
@@ -581,7 +582,7 @@ fn host_and_collection_lifecycle() {
     for (path, original) in host_files.iter().zip(originals) {
         assert_eq!(fs::read(path).unwrap(), original);
     }
-    ws.admin(&["update", "--accept-recipient-changes"]);
+    ws.admin(&["update", "--yes"]);
     for name in ["seed", "external"] {
         let path = format!("secrets/host-alpha/{name}.age");
         assert!(ws.plaintext(&path, &master_b).is_ok());
@@ -643,7 +644,7 @@ fn check_luks_password(dir: &Path, password: &[u8]) {
 fn collection_activation_uses_its_own_seed_and_the_member_host_identity() {
     let ws = Workspace::new();
     let admin = age::pq::Identity::generate();
-    let inventory = json!({"ops": {
+    let inventory = json!({"version": 1, "collections": {}, "hosts": {"ops": {
         "hostname": "ops", "masterRecipients": [admin.to_public().to_string()],
         "identityName": "decrypt", "secrets": {
             "decrypt": {"age": {}}, "obsolete": {"prompt": {}}, "obsolete-derived": {"hex": {}}
@@ -651,7 +652,7 @@ fn collection_activation_uses_its_own_seed_and_the_member_host_identity() {
         "collections": {"ops": {"secrets": {
             "token": {"password": {}}, "other": {"hex": {}}
         }}}
-    }});
+    }}});
     fs::write(
         ws.path("inventory.json"),
         serde_json::to_vec(&inventory).unwrap(),
@@ -700,7 +701,7 @@ fn collection_activation_uses_its_own_seed_and_the_member_host_identity() {
     let mut manifest = json!({
         "hostname": "ops", "identityName": "decrypt", "identityGenerator": {"age": {}},
         "seedFile": "private/seed", "runtimeDir": ws.path("runtime"), "secretsPath": ws.path("installed"),
-        "usersPath": ws.path("early"), "templates": {},
+        "usersPath": ws.path("early"), "keepGenerations": 2, "templates": {},
         "secrets": {"token": {"collection": "ops", "name": "token", "generator":{"password": {}},
             "encryptedSeed": "secrets/collection-ops/seed.age", "neededForUsers": false,
             "owner": access_user, "group": access_group, "mode":"0400"}}
@@ -780,7 +781,7 @@ fn collection_activation_uses_its_own_seed_and_the_member_host_identity() {
         "-i",
         "key",
         "update",
-        "--accept-recipient-changes",
+        "--yes",
     ]);
     assert_eq!(ws.payload(stem), payload);
     let repaired = ws.meta(stem);
@@ -790,11 +791,13 @@ fn collection_activation_uses_its_own_seed_and_the_member_host_identity() {
 
     let mut inventory: Value =
         serde_json::from_slice(&fs::read(ws.path("inventory.json")).unwrap()).unwrap();
-    inventory["ops"]["collections"]
+    inventory["hosts"]["ops"]["collections"]
         .as_object_mut()
         .unwrap()
         .remove("ops");
-    let secrets = inventory["ops"]["secrets"].as_object_mut().unwrap();
+    let secrets = inventory["hosts"]["ops"]["secrets"]
+        .as_object_mut()
+        .unwrap();
     secrets.remove("obsolete");
     secrets.remove("obsolete-derived");
     fs::write(

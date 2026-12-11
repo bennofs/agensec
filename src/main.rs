@@ -45,7 +45,7 @@ enum Action {
     /// Reconcile the repository with the declared inventory.
     Update {
         /// Apply the displayed update without prompting.
-        #[arg(long, alias = "accept-recipient-changes")]
+        #[arg(long)]
         yes: bool,
     },
     /// Edit a declared prompt secret using VISUAL or EDITOR.
