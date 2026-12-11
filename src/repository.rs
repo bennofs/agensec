@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::{
-    derive::{self, Generator, Scope, ScopeKind, Seed},
+    derive::{self, Scope, ScopeKind, Seed},
     envelope::{self, Identities},
     files,
     inventory::{self, Host, Inventory},
@@ -36,6 +36,10 @@ impl<'a> SecretPath<'a> {
             path.extension().is_some_and(|ext| ext == "age"),
             "expected a .age file"
         );
+        Self::from_record(path)
+    }
+
+    fn from_record(path: &'a Path) -> Result<Self> {
         let name = path
             .file_stem()
             .and_then(|name| name.to_str())
@@ -74,7 +78,7 @@ impl<'a> SecretPath<'a> {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Metadata {
     recipients: Vec<String>,
@@ -98,6 +102,15 @@ enum StoredMetadata {
     Derived(DerivedMetadata),
 }
 
+enum Update<'a> {
+    Seed(SecretPath<'a>, Vec<u8>, Vec<String>),
+    Prompt(SecretPath<'a>, Vec<String>),
+    Rewrap(SecretPath<'a>, Metadata, Option<Metadata>),
+    Metadata(PathBuf, Vec<u8>),
+    RemoveFile(PathBuf),
+    RemoveDirectory(PathBuf),
+}
+
 impl<'a> Repository<'a> {
     pub fn open(dir: &'a Path, identity_paths: &[PathBuf]) -> Result<Self> {
         fs::create_dir_all(dir)?;
@@ -113,6 +126,7 @@ impl<'a> Repository<'a> {
 
     pub fn update(&self, inventory: &Inventory, approved: bool) -> Result<()> {
         let mut public_keys = BTreeMap::new();
+        let mut updates = Vec::new();
         for config in inventory.scope_configs() {
             let scope = config.id.scope();
             let seed = self.load_or_generate_seed(scope)?;
@@ -130,15 +144,78 @@ impl<'a> Repository<'a> {
                 Ok(key)
             })?;
             let backup = SecretPath::seed(scope);
-            self.confirm_recipient_changes(backup, &config.secrets, &recipients, approved)?;
-            let backup_meta = self.synchronize(backup, &recipients, || Ok(seed.as_ref()))?;
-            self.generate(
-                scope,
-                &seed,
-                &config.secrets,
-                &recipients,
-                &backup_meta.payload_hash,
-            )?;
+            let backup_meta = match self.plan_encrypted(backup, &recipients, &mut updates)? {
+                Some(metadata) => metadata,
+                None => {
+                    let data = envelope::encrypt(seed.as_ref(), &recipients)?;
+                    let metadata = encrypted_metadata(&data, &recipients)?;
+                    updates.push(Update::Seed(backup, data, recipients.clone()));
+                    metadata
+                }
+            };
+            for (name, generator) in &config.secrets {
+                let secret = SecretPath { scope, name };
+                if generator.is_prompt() {
+                    if self
+                        .plan_encrypted(secret, &recipients, &mut updates)?
+                        .is_none()
+                    {
+                        updates.push(Update::Prompt(secret, recipients.clone()));
+                    }
+                } else {
+                    ensure!(
+                        !self.path(secret, "age").try_exists()?,
+                        "encrypted file exists for derived secret {}",
+                        secret.relative("age").display()
+                    );
+                    let path = self.path(secret, "json");
+                    let data = metadata_json(&DerivedMetadata {
+                        payload_hash: backup_meta.payload_hash.clone(),
+                        public_key: derive::generate(&seed, scope, name, generator)?.public_key,
+                    })?;
+                    if files::optional(&path)?.as_deref() != Some(&data) {
+                        updates.push(Update::Metadata(path, data));
+                    }
+                }
+            }
+        }
+        self.plan_removals(inventory, &mut updates)?;
+        if updates.is_empty() {
+            return Ok(());
+        }
+        for update in &updates {
+            update.show();
+        }
+        if !approved {
+            confirm_changes()?;
+        }
+        for update in updates {
+            match update {
+                Update::Seed(secret, data, recipients) => {
+                    self.record(secret, &data, &recipients)?;
+                }
+                Update::Prompt(secret, recipients) => {
+                    let plaintext = editor(&[], secret.name)?;
+                    self.record(
+                        secret,
+                        &envelope::encrypt(&plaintext, &recipients)?,
+                        &recipients,
+                    )?;
+                }
+                Update::Rewrap(secret, metadata, _) => {
+                    let path = self.path(secret, "age");
+                    let rewrapped =
+                        envelope::rewrap(&fs::read(&path)?, &self.identities, &metadata.recipients)
+                            .with_context(|| format!("rewrapping {}", path.display()))?;
+                    self.record(secret, &rewrapped, &metadata.recipients)?;
+                }
+                Update::Metadata(path, data) => files::write(&path, &data, 0o644)?,
+                Update::RemoveFile(path) => fs::remove_file(&path)
+                    .with_context(|| format!("removing {}", path.display()))?,
+                Update::RemoveDirectory(path) => {
+                    fs::remove_dir(&path).with_context(|| format!("removing {}", path.display()))?
+                }
+            }
         }
         Ok(())
     }
@@ -253,101 +330,70 @@ impl<'a> Repository<'a> {
             .with_context(|| format!("opening {}", path.display()))
     }
 
-    fn confirm_recipient_changes(
+    fn plan_encrypted<'s>(
         &self,
-        backup: SecretPath<'_>,
-        secrets: &BTreeMap<String, Generator>,
+        secret: SecretPath<'s>,
         recipients: &[String],
-        approved: bool,
-    ) -> Result<()> {
-        let prompts = secrets
-            .iter()
-            .filter(|(_, generator)| generator.is_prompt())
-            .map(|(name, _)| SecretPath {
-                scope: backup.scope,
-                name,
-            });
-        for secret in std::iter::once(backup).chain(prompts) {
-            if self.path(secret, "age").try_exists()? {
-                let metadata = self.metadata(secret)?;
-                if metadata
-                    .as_ref()
-                    .is_none_or(|metadata| metadata.recipients != recipients)
-                {
-                    confirm_changes(
-                        &secret.relative("age"),
-                        metadata.as_ref(),
-                        recipients,
-                        approved,
-                    )?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn synchronize<B: AsRef<[u8]>>(
-        &self,
-        secret: SecretPath<'_>,
-        recipients: &[String],
-        create: impl FnOnce() -> Result<B>,
-    ) -> Result<Metadata> {
+        updates: &mut Vec<Update<'s>>,
+    ) -> Result<Option<Metadata>> {
         let path = self.path(secret, "age");
+        let previous = self.metadata(secret)?;
         let Some(data) = files::optional(&path)? else {
             ensure!(
-                self.metadata(secret)?.is_none(),
+                previous.is_none(),
                 "{} is missing but its metadata exists",
                 path.display()
             );
-            return self.record(
-                secret,
-                &envelope::encrypt(create()?.as_ref(), recipients)?,
-                recipients,
-            );
+            return Ok(None);
         };
-        let payload = envelope::payload(&data)?;
-        let metadata = self.metadata(secret)?;
-        let header_hash = hex::encode(Sha256::digest(&data[..data.len() - payload.len()]));
-        if let Some(metadata) = metadata
-            && metadata.recipients == recipients
-            && metadata.header_hash == header_hash
-            && metadata.payload_hash == hex::encode(Sha256::digest(payload))
-        {
-            return Ok(metadata);
+        let metadata = encrypted_metadata(&data, recipients)?;
+        if previous.as_ref() != Some(&metadata) {
+            updates.push(Update::Rewrap(secret, metadata.clone(), previous));
         }
-        let rewrapped = envelope::rewrap(&data, &self.identities, recipients)
-            .with_context(|| format!("rewrapping {}", path.display()))?;
-        self.record(secret, &rewrapped, recipients)
+        Ok(Some(metadata))
     }
 
-    fn generate(
-        &self,
-        scope: Scope<'_>,
-        seed: &Seed,
-        secrets: &BTreeMap<String, Generator>,
-        recipients: &[String],
-        seed_payload_hash: &str,
-    ) -> Result<()> {
-        for (name, generator) in secrets {
-            let secret = SecretPath { scope, name };
-            if generator.is_prompt() {
-                self.synchronize(secret, recipients, || editor(&[], name))?;
-            } else {
-                ensure!(
-                    !self.path(secret, "age").try_exists()?,
-                    "encrypted file exists for derived secret {}",
-                    secret.relative("age").display()
-                );
-                let public_key = derive::generate(seed, scope, name, generator)?.public_key;
-                self.write_metadata(
-                    secret,
-                    &DerivedMetadata {
-                        payload_hash: seed_payload_hash.to_owned(),
-                        public_key,
-                    },
-                )?;
+    fn plan_removals(&self, inventory: &Inventory, updates: &mut Vec<Update<'_>>) -> Result<()> {
+        let mut files = Vec::new();
+        let mut directories = Vec::new();
+        for entry in fs::read_dir(self.dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let directory = entry.path();
+            let seed = directory.join("seed.age");
+            let Ok(secret) = SecretPath::from_file(&seed) else {
+                continue;
+            };
+            let config = inventory.scope_config(secret.scope);
+            let mut empty_after_removal = true;
+            for entry in fs::read_dir(&directory)? {
+                let entry = entry?;
+                let path = entry.path();
+                if let Ok(secret) = SecretPath::from_record(&path)
+                    && path
+                        .extension()
+                        .is_some_and(|ext| ext == "age" || ext == "json")
+                    && !entry.file_type()?.is_dir()
+                    && config.is_none_or(|config| {
+                        secret.name != inventory::SEED_NAME
+                            && !config.secrets.contains_key(secret.name)
+                    })
+                {
+                    files.push(path);
+                } else {
+                    empty_after_removal = false;
+                }
+            }
+            if config.is_none() && empty_after_removal {
+                directories.push(directory);
             }
         }
+        files.sort();
+        directories.sort();
+        updates.extend(files.into_iter().map(Update::RemoveFile));
+        updates.extend(directories.into_iter().map(Update::RemoveDirectory));
         Ok(())
     }
 
@@ -374,12 +420,7 @@ impl<'a> Repository<'a> {
         data: &[u8],
         recipients: &[String],
     ) -> Result<Metadata> {
-        let payload = envelope::payload(data)?;
-        let metadata = Metadata {
-            recipients: recipients.to_vec(),
-            header_hash: hex::encode(Sha256::digest(&data[..data.len() - payload.len()])),
-            payload_hash: hex::encode(Sha256::digest(payload)),
-        };
+        let metadata = encrypted_metadata(data, recipients)?;
         let path = self.path(secret, "age");
         let parent = files::parent_dir(&path);
         fs::create_dir_all(parent)?;
@@ -405,8 +446,7 @@ impl<'a> Repository<'a> {
 
     fn write_metadata(&self, secret: SecretPath<'_>, metadata: &impl Serialize) -> Result<()> {
         let path = self.path(secret, "json");
-        let mut json = serde_json::to_vec_pretty(metadata)?;
-        json.push(b'\n');
+        let json = metadata_json(metadata)?;
         if files::optional(&path)?.as_deref() != Some(&json) {
             files::write(&path, &json, 0o644)?;
         }
@@ -414,16 +454,50 @@ impl<'a> Repository<'a> {
     }
 }
 
-fn confirm_changes(
-    path: &Path,
-    previous: Option<&Metadata>,
-    recipients: &[String],
-    approved: bool,
-) -> Result<()> {
-    eprintln!("Recipient changes for {}:", path.display());
-    let previous = previous
-        .map(|metadata| metadata.recipients.as_slice())
-        .unwrap_or_default();
+fn encrypted_metadata(data: &[u8], recipients: &[String]) -> Result<Metadata> {
+    let payload = envelope::payload(data)?;
+    Ok(Metadata {
+        recipients: recipients.to_vec(),
+        header_hash: hex::encode(Sha256::digest(&data[..data.len() - payload.len()])),
+        payload_hash: hex::encode(Sha256::digest(payload)),
+    })
+}
+
+fn metadata_json(metadata: &impl Serialize) -> Result<Vec<u8>> {
+    let mut json = serde_json::to_vec_pretty(metadata)?;
+    json.push(b'\n');
+    Ok(json)
+}
+
+impl Update<'_> {
+    fn show(&self) {
+        match self {
+            Self::Seed(secret, _, recipients) | Self::Prompt(secret, recipients) => {
+                eprintln!("Create {}", secret.relative("age").display());
+                show_recipients(&[], recipients);
+            }
+            Self::Rewrap(secret, metadata, previous) => {
+                let path = secret.relative("age");
+                let previous = previous
+                    .as_ref()
+                    .map(|value| value.recipients.as_slice())
+                    .unwrap_or_default();
+                if previous == metadata.recipients {
+                    eprintln!("Repair {}", path.display());
+                } else {
+                    eprintln!("Recipient changes for {}:", path.display());
+                    show_recipients(previous, &metadata.recipients);
+                }
+            }
+            Self::Metadata(path, _) => eprintln!("Update {}", path.display()),
+            Self::RemoveFile(path) | Self::RemoveDirectory(path) => {
+                eprintln!("Remove {}", path.display())
+            }
+        }
+    }
+}
+
+fn show_recipients(previous: &[String], recipients: &[String]) {
     for recipient in recipients
         .iter()
         .filter(|recipient| !previous.contains(recipient))
@@ -436,22 +510,22 @@ fn confirm_changes(
     {
         eprintln!("  - {recipient}");
     }
-    if !approved {
-        let mut tty = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("/dev/tty")
-            .context("recipient changes require confirmation")?;
-        write!(tty, "Rewrap {}? [y/N] ", path.display())?;
-        tty.flush()?;
-        let mut answer = String::new();
-        io::BufReader::new(tty).read_line(&mut answer)?;
-        ensure!(
-            answer.trim().eq_ignore_ascii_case("y"),
-            "recipient change declined for {}",
-            path.display()
-        );
-    }
+}
+
+fn confirm_changes() -> Result<()> {
+    let mut tty = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .context("repository changes require confirmation")?;
+    write!(tty, "Apply all repository changes? [y/N] ")?;
+    tty.flush()?;
+    let mut answer = String::new();
+    io::BufReader::new(tty).read_line(&mut answer)?;
+    ensure!(
+        answer.trim().eq_ignore_ascii_case("y"),
+        "repository changes declined"
+    );
     Ok(())
 }
 

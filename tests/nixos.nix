@@ -87,13 +87,21 @@ pkgs.testers.runNixOSTest {
     machine.succeed("test $(stat -c '%U:%G:%a' /run/secrets-for-users/early) = root:root:400")
     machine.succeed("test $(stat -c '%U:%G:%a' /run/secrets/token) = worker:workers:440")
     machine.succeed("test $(stat -c '%U:%G:%a' /run/secrets/ssh_host_ed25519_key) = root:root:600")
-    machine.succeed("ssh-keyscan -T 30 -t ed25519 127.0.0.1 | cut -d' ' -f2,3 > /run/served-key; ssh-keygen -y -f /run/secrets/ssh_host_ed25519_key | cut -d' ' -f1,2 | cmp - /run/served-key")
+    machine.succeed("""
+        set -eu
+        ssh-keyscan -T 30 -t ed25519 127.0.0.1 > /run/ssh-keyscan
+        awk '$2 == "ssh-ed25519" { print $2, $3 }' /run/ssh-keyscan > /run/served-key
+        test -s /run/served-key
+        ssh-keygen -y -f /run/secrets/ssh_host_ed25519_key > /run/installed-key
+        awk '$1 == "ssh-ed25519" { print $1, $2 }' /run/installed-key | cmp - /run/served-key
+    """)
     machine.succeed("(printf token=; cat /run/secrets/token) | cmp - /run/secrets/rendered/config")
     machine.succeed("readlink /run/secrets > /run/first-secret-generation; readlink /run/secrets-for-users > /run/early-secret-generation")
     machine.succeed("systemctl restart agensec-secrets; test -s \"$(cat /run/first-secret-generation)/token\"; test \"$(cat /run/first-secret-generation)\" != \"$(readlink /run/secrets)\"")
     machine.succeed("readlink /run/secrets > /run/generation-before-failure; chmod 644 /var/lib/agensec/seed")
     machine.fail("systemctl restart agensec-secrets")
     machine.succeed("readlink /run/secrets | cmp - /run/generation-before-failure; chmod 600 /var/lib/agensec/seed; systemctl restart agensec-secrets")
+    machine.succeed("systemctl start agensec-cleanup")
     machine.succeed("test ! -e \"$(cat /run/first-secret-generation)\"; test -s \"$(cat /run/generation-before-failure)/token\"; readlink /run/secrets-for-users | cmp - /run/early-secret-generation")
     machine.succeed("/etc/agensec/test-bootloader && test -e /run/agensec-bootloader-ran")
     machine.succeed("grep -q /var/lib/agensec/initrd/ssh_host_ed25519_key /etc/agensec/initrd-secrets")

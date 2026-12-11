@@ -214,7 +214,7 @@ fn host_and_collection_lifecycle() {
         .remove("scope");
 
     ws.inventory(&inventory);
-    ws.admin(&["update"]);
+    ws.admin(&["update", "--yes"]);
 
     let host_seed = ws.seed("host-alpha");
     assert_eq!(
@@ -433,6 +433,7 @@ fn host_and_collection_lifecycle() {
         initial_api,
         fs::read(ws.path("secrets/collection-shared/api-key.age")).unwrap()
     );
+    assert!(!ws.path("secrets/host-beta-west").exists());
     ws.admin(&["update", "--accept-recipient-changes"]);
     assert_eq!(ws.payload("collection-shared/seed"), seed_payload);
     assert_eq!(ws.payload("collection-shared/api-key"), api_payload);
@@ -574,7 +575,9 @@ fn collection_activation_uses_its_own_seed_and_the_member_host_identity() {
     let admin = age::pq::Identity::generate();
     let inventory = json!({"ops": {
         "hostname": "ops", "masterRecipients": [admin.to_public().to_string()],
-        "identityName": "decrypt", "secrets": {"decrypt": {"age": {}}},
+        "identityName": "decrypt", "secrets": {
+            "decrypt": {"age": {}}, "obsolete": {"prompt": {}}, "obsolete-derived": {"hex": {}}
+        },
         "collections": {"ops": {"secrets": {
             "token": {"password": {}}, "other": {"hex": {}}
         }}}
@@ -585,7 +588,14 @@ fn collection_activation_uses_its_own_seed_and_the_member_host_identity() {
     )
     .unwrap();
     fs::write(ws.path("admin"), admin.to_string().expose_secret()).unwrap();
-    ws.run(&["--inventory", "inventory.json", "-i", "admin", "update"]);
+    ws.run(&[
+        "--inventory",
+        "inventory.json",
+        "-i",
+        "admin",
+        "update",
+        "--yes",
+    ]);
     let key = ws.run(&[
         "--inventory",
         "inventory.json",
@@ -634,19 +644,26 @@ fn collection_activation_uses_its_own_seed_and_the_member_host_identity() {
         ws.run(&["activate", "manifest.json"]);
         fs::read_link(ws.path("installed")).unwrap()
     };
+    let cleanup = || {
+        ws.run(&["cleanup", "manifest.json"]);
+    };
     let first = activate(&manifest);
     let second = activate(&manifest);
     assert_ne!(first, second);
     assert!(first.join("token").is_file());
     let third = activate(&manifest);
+    assert!(first.exists());
+    cleanup();
     assert!(!first.exists());
     assert!(second.join("token").is_file());
     manifest["keepGenerations"] = json!(0);
     let fourth = activate(&manifest);
+    cleanup();
     assert!(second.join("token").is_file());
     assert!(third.join("token").is_file());
     manifest["keepGenerations"] = json!(1);
     let current = activate(&manifest);
+    cleanup();
     for old in [second, third, fourth] {
         assert!(!old.exists());
     }
@@ -700,4 +717,42 @@ fn collection_activation_uses_its_own_seed_and_the_member_host_identity() {
     assert_eq!(repaired["recipients"], metadata["recipients"]);
     assert_eq!(repaired["payloadHash"], metadata["payloadHash"]);
     assert_ne!(repaired["headerHash"], metadata["headerHash"]);
+
+    let mut inventory: Value =
+        serde_json::from_slice(&fs::read(ws.path("inventory.json")).unwrap()).unwrap();
+    inventory["ops"]["collections"]
+        .as_object_mut()
+        .unwrap()
+        .remove("ops");
+    let secrets = inventory["ops"]["secrets"].as_object_mut().unwrap();
+    secrets.remove("obsolete");
+    secrets.remove("obsolete-derived");
+    fs::write(
+        ws.path("inventory.json"),
+        serde_json::to_vec(&inventory).unwrap(),
+    )
+    .unwrap();
+    let result = ws
+        .command(&["--inventory", "inventory.json", "-i", "admin", "update"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(ws.path("secrets/collection-ops/seed.age").exists());
+    for name in ["obsolete.age", "obsolete.json", "obsolete-derived.json"] {
+        assert!(ws.path(&format!("secrets/host-ops/{name}")).exists());
+    }
+    fs::write(ws.path("secrets/host-ops/README"), b"keep").unwrap();
+    ws.run(&[
+        "--inventory",
+        "inventory.json",
+        "-i",
+        "admin",
+        "update",
+        "--yes",
+    ]);
+    assert!(!ws.path("secrets/collection-ops").exists());
+    for name in ["obsolete.age", "obsolete.json", "obsolete-derived.json"] {
+        assert!(!ws.path(&format!("secrets/host-ops/{name}")).exists());
+    }
+    assert!(ws.path("secrets/host-ops/README").exists());
 }

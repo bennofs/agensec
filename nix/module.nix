@@ -430,11 +430,23 @@ in
           "sysinit-reactivation.target"
           "shutdown.target"
         ];
+        wants = lib.optional (cfg.keepGenerations > 0) "agensec-cleanup.service";
         wantedBy = [ "sysinit.target" ];
         requiredBy = [ "sysinit-reactivation.target" ];
         conflicts = [ "shutdown.target" ];
       };
     }
+    (mkIf (cfg.keepGenerations > 0) {
+      systemd.services.agensec-cleanup = {
+        after = [ "agensec-secrets.service" ];
+        requisite = [ "agensec-secrets.service" ];
+        serviceConfig = {
+          Type = "oneshot";
+          ExecStart = "${bin} cleanup ${manifest}";
+          UMask = "0077";
+        };
+      };
+    })
     (mkIf (hasEarly && userServices == [ ]) {
       system.activationScripts.agensecUsers = lib.stringAfter [ "specialfs" ] earlyExec;
       system.activationScripts.users.deps = [ "agensecUsers" ];

@@ -41,10 +41,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
-    /// Generate missing files and reconcile age recipients.
+    /// Reconcile the repository with the declared inventory.
     Update {
-        #[arg(long)]
-        accept_recipient_changes: bool,
+        /// Apply the displayed update without prompting.
+        #[arg(long, alias = "accept-recipient-changes")]
+        yes: bool,
     },
     /// Edit a declared prompt secret using VISUAL or EDITOR.
     Edit {
@@ -73,6 +74,8 @@ enum Action {
         early: bool,
     },
     #[command(hide = true)]
+    Cleanup { manifest: PathBuf },
+    #[command(hide = true)]
     DeriveFile {
         hostname: String,
         #[arg(long)]
@@ -92,10 +95,9 @@ fn main() -> Result<()> {
 
 fn run(cli: Cli) -> Result<()> {
     match &cli.action {
-        Action::Update {
-            accept_recipient_changes,
-        } => Repository::open(&cli.secrets_dir, &cli.identity)?
-            .update(&inventory(&cli)?, *accept_recipient_changes),
+        Action::Update { yes } => {
+            Repository::open(&cli.secrets_dir, &cli.identity)?.update(&inventory(&cli)?, *yes)
+        }
         Action::Edit { file, from } => {
             let file = file
                 .canonicalize()
@@ -119,6 +121,9 @@ fn run(cli: Cli) -> Result<()> {
         }
         Action::Activate { manifest, early } => {
             activate::install(serde_json::from_reader(fs::File::open(manifest)?)?, *early)
+        }
+        Action::Cleanup { manifest } => {
+            activate::cleanup(serde_json::from_reader(fs::File::open(manifest)?)?)
         }
         Action::DeriveFile {
             hostname,

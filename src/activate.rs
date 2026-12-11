@@ -83,13 +83,7 @@ pub fn install(manifest: Manifest, early: bool) -> Result<()> {
     )?;
     let identities: envelope::Identities = vec![Box::new(identity)];
     let dir = std::path::absolute(&manifest.runtime_dir)?;
-    let lock = files::secure_dir(&dir, true, false)?;
-    let metadata = lock.metadata()?;
-    ensure!(
-        metadata.uid() == geteuid().as_raw() && metadata.mode() & 0o022 == 0,
-        "generation directory must be owned by the caller and protected against writes by others"
-    );
-    lock.lock()?;
+    let lock = lock_runtime_dir(&dir, true)?;
     lock.set_permissions(fs::Permissions::from_mode(0o751))?;
     let phase = if early { "users" } else { "secrets" };
     let stage = files::private_tempdir()
@@ -104,7 +98,55 @@ pub fn install(manifest: Manifest, early: bool) -> Result<()> {
     } else {
         &manifest.secrets_path
     };
-    publish_generation(stage, link, &dir, phase, manifest.keep_generations)
+    publish_generation(stage, link)
+}
+
+fn lock_runtime_dir(dir: &Path, create: bool) -> Result<fs::File> {
+    let lock = files::secure_dir(dir, create, false)?;
+    let metadata = lock.metadata()?;
+    ensure!(
+        metadata.uid() == geteuid().as_raw() && metadata.mode() & 0o022 == 0,
+        "generation directory must be owned by the caller and protected against writes by others"
+    );
+    lock.lock()?;
+    Ok(lock)
+}
+
+pub fn cleanup(manifest: Manifest) -> Result<()> {
+    if manifest.keep_generations == 0 {
+        return Ok(());
+    }
+    let dir = std::path::absolute(&manifest.runtime_dir)?;
+    let _lock = lock_runtime_dir(&dir, false)?;
+    for (phase, link) in [
+        ("users", &manifest.users_path),
+        ("secrets", &manifest.secrets_path),
+    ] {
+        let current = match fs::read_link(link) {
+            Ok(path) => path,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error).with_context(|| format!("reading {}", link.display())),
+        };
+        let prefix = format!(".{phase}-");
+        ensure!(
+            current.parent() == Some(dir.as_path())
+                && current
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(&prefix))
+                && current.symlink_metadata()?.is_dir(),
+            "{} does not point to a {phase} generation",
+            link.display()
+        );
+        let previous = fs::read_link(current.join(".previous")).ok();
+        prune_generations(
+            &dir,
+            &prefix,
+            &current,
+            previous.as_deref(),
+            manifest.keep_generations - 1,
+        )?;
+    }
+    Ok(())
 }
 
 fn write_secrets(
@@ -216,49 +258,35 @@ fn render_templates(manifest: &Manifest, stage: &Path) -> Result<()> {
     Ok(())
 }
 
-fn publish_generation(
-    stage: tempfile::TempDir,
-    link: &Path,
-    dir: &Path,
-    phase: &str,
-    keep_generations: usize,
-) -> Result<()> {
+fn publish_generation(stage: tempfile::TempDir, link: &Path) -> Result<()> {
     let link = std::path::absolute(link)?;
     let parent = files::parent_dir(&link);
     files::secure_dir(parent, false, false)?;
-    let previous = fs::read_link(&link).ok();
+    if let Ok(previous) = fs::read_link(&link) {
+        symlink(previous, stage.path().join(".previous"))?;
+    }
     let temp_link = files::private_tempdir().tempdir_in(parent)?;
     let next = temp_link.path().join("next");
     symlink(stage.path(), &next)?;
     fs::set_permissions(stage.path(), fs::Permissions::from_mode(0o751))?;
     fs::rename(&next, &link)?;
-    let current = stage.keep();
-    if keep_generations > 0 {
-        prune_generations(
-            dir,
-            phase,
-            &current,
-            previous.as_deref(),
-            keep_generations - 1,
-        )?;
-    }
+    let _ = stage.keep();
     Ok(())
 }
 
 fn prune_generations(
     dir: &Path,
-    phase: &str,
+    prefix: &str,
     current: &Path,
     previous: Option<&Path>,
     keep_old: usize,
 ) -> Result<()> {
-    let prefix = format!(".{phase}-");
     let mut generations = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
         if path != current
-            && entry.file_name().to_string_lossy().starts_with(&prefix)
+            && entry.file_name().to_string_lossy().starts_with(prefix)
             && entry.file_type()?.is_dir()
         {
             generations.push((
