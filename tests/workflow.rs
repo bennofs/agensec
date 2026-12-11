@@ -16,7 +16,10 @@ struct Workspace {
 
 impl Workspace {
     fn new() -> Self {
-        let root = tempfile::tempdir().unwrap();
+        let root = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
         let editor = root.path().join("editor");
         fs::write(
             &editor,
@@ -24,6 +27,7 @@ impl Workspace {
 case "$1" in /dev/shm/*) ;; *) exit 1 ;; esac
 [ "${1%/*}" = "$TMPDIR" ] || exit 1
 [ "$TMPDIR" = "$XDG_STATE_HOME" ] || exit 1
+[ "$(stat -c %a "$TMPDIR")" = 700 ] || exit 1
 printf 'initial external secret' > "$1"
 "#,
         )
@@ -223,7 +227,10 @@ fn host_and_collection_lifecycle() {
         fs::read(&host_seed).unwrap()
     );
     assert_eq!(fs::metadata(&host_seed).unwrap().len(), 32);
-    let recovery_stage = tempfile::tempdir_in("/dev/shm").unwrap();
+    let recovery_stage = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/dev/shm")
+        .unwrap();
     let output = recovery_stage.path().join("root/var/lib/agensec/seed");
     let args = [
         "-i",
@@ -236,6 +243,16 @@ fn host_and_collection_lifecycle() {
     ];
     ws.run(&args);
     ws.run(&args);
+    let parent = output.parent().unwrap();
+    fs::set_permissions(parent, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(!ws.command(&args).output().unwrap().status.success());
+    fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
+    let moved = parent.with_file_name("moved");
+    fs::rename(parent, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, parent).unwrap();
+    assert!(!ws.command(&args).output().unwrap().status.success());
+    fs::remove_file(parent).unwrap();
+    fs::rename(moved, parent).unwrap();
     assert_eq!(fs::read(&output).unwrap(), fs::read(&host_seed).unwrap());
     assert_eq!(
         ws.run(&[
@@ -261,7 +278,10 @@ fn host_and_collection_lifecycle() {
 
     let disk_password = ws.admin(&["export", "secrets/host-alpha/seed.age", "luks"]);
     assert_eq!(disk_password.len(), 49);
-    let disk_stage = tempfile::tempdir_in("/dev/shm").unwrap();
+    let disk_stage = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/dev/shm")
+        .unwrap();
     let disk_key = disk_stage.path().join("disk.pass");
     ws.admin(&[
         "export",
@@ -597,7 +617,7 @@ fn collection_activation_uses_its_own_seed_and_the_member_host_identity() {
         .unwrap()
         .unwrap()
         .name;
-    let manifest = json!({
+    let mut manifest = json!({
         "hostname": "ops", "identityName": "decrypt", "identityGenerator": {"age": {}},
         "seedFile": "private/seed", "runtimeDir": ws.path("runtime"), "secretsPath": ws.path("installed"),
         "usersPath": ws.path("early"), "templates": {},
@@ -605,12 +625,32 @@ fn collection_activation_uses_its_own_seed_and_the_member_host_identity() {
             "encryptedSeed": "secrets/collection-ops/seed.age", "neededForUsers": false,
             "owner": access_user, "group": access_group, "mode":"0400"}}
     });
-    fs::write(
-        ws.path("manifest.json"),
-        serde_json::to_vec(&manifest).unwrap(),
-    )
-    .unwrap();
-    ws.run(&["activate", "manifest.json"]);
+    let activate = |manifest: &Value| {
+        fs::write(
+            ws.path("manifest.json"),
+            serde_json::to_vec(manifest).unwrap(),
+        )
+        .unwrap();
+        ws.run(&["activate", "manifest.json"]);
+        fs::read_link(ws.path("installed")).unwrap()
+    };
+    let first = activate(&manifest);
+    let second = activate(&manifest);
+    assert_ne!(first, second);
+    assert!(first.join("token").is_file());
+    let third = activate(&manifest);
+    assert!(!first.exists());
+    assert!(second.join("token").is_file());
+    manifest["keepGenerations"] = json!(0);
+    let fourth = activate(&manifest);
+    assert!(second.join("token").is_file());
+    assert!(third.join("token").is_file());
+    manifest["keepGenerations"] = json!(1);
+    let current = activate(&manifest);
+    for old in [second, third, fourth] {
+        assert!(!old.exists());
+    }
+    assert!(current.join("token").is_file());
     for name in ["token", "other"] {
         let value = ws.run(&[
             "--inventory",
@@ -640,4 +680,24 @@ fn collection_activation_uses_its_own_seed_and_the_member_host_identity() {
         fs::read(ws.path("secrets/collection-ops/seed.age")).unwrap(),
         before
     );
+
+    let stem = "collection-ops/seed";
+    let payload = ws.payload(stem);
+    let metadata = ws.meta(stem);
+    fs::remove_file(ws.path("secrets/collection-ops/seed.json")).unwrap();
+    ws.run(&[
+        "--inventory",
+        "inventory.json",
+        "-i",
+        "admin",
+        "-i",
+        "key",
+        "update",
+        "--accept-recipient-changes",
+    ]);
+    assert_eq!(ws.payload(stem), payload);
+    let repaired = ws.meta(stem);
+    assert_eq!(repaired["recipients"], metadata["recipients"]);
+    assert_eq!(repaired["payloadHash"], metadata["payloadHash"]);
+    assert_ne!(repaired["headerHash"], metadata["headerHash"]);
 }

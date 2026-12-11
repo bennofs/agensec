@@ -1,12 +1,12 @@
 use std::{
     collections::BTreeMap,
-    fs::{self, File},
-    os::unix::fs::{PermissionsExt, symlink},
+    fs,
+    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, ensure};
-use nix::unistd::{Gid, Group, Uid, User, chown};
+use nix::unistd::{Gid, Group, Uid, User, fchown, geteuid};
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
@@ -23,10 +23,16 @@ pub struct Manifest {
     runtime_dir: PathBuf,
     secrets_path: PathBuf,
     users_path: PathBuf,
+    #[serde(default = "default_keep_generations")]
+    keep_generations: usize,
     identity_name: String,
     identity_generator: Generator,
     secrets: BTreeMap<String, Secret>,
     templates: BTreeMap<String, Template>,
+}
+
+fn default_keep_generations() -> usize {
+    2
 }
 
 #[derive(Deserialize)]
@@ -76,30 +82,29 @@ pub fn install(manifest: Manifest, early: bool) -> Result<()> {
         &manifest.identity_generator,
     )?;
     let identities: envelope::Identities = vec![Box::new(identity)];
-    let dir = &manifest.runtime_dir;
-    fs::create_dir_all(dir)?;
+    let dir = std::path::absolute(&manifest.runtime_dir)?;
+    let lock = files::secure_dir(&dir, true, false)?;
+    let metadata = lock.metadata()?;
     ensure!(
-        dir.symlink_metadata()?.is_dir(),
-        "generation directory must be a real directory"
+        metadata.uid() == geteuid().as_raw() && metadata.mode() & 0o022 == 0,
+        "generation directory must be owned by the caller and protected against writes by others"
     );
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o751))?;
-    let lock = File::open(dir)?;
     lock.lock()?;
+    lock.set_permissions(fs::Permissions::from_mode(0o751))?;
     let phase = if early { "users" } else { "secrets" };
-    let stage = tempfile::Builder::new()
+    let stage = files::private_tempdir()
         .prefix(&format!(".{phase}-"))
-        .tempdir_in(dir)?;
+        .tempdir_in(&dir)?;
     write_secrets(&manifest, stage.path(), early, &local_seed, &identities)?;
     if !early {
         render_templates(&manifest, stage.path())?;
     }
-    fs::set_permissions(stage.path(), fs::Permissions::from_mode(0o751))?;
     let link = if early {
         &manifest.users_path
     } else {
         &manifest.secrets_path
     };
-    publish_generation(stage, link, dir, phase)
+    publish_generation(stage, link, &dir, phase, manifest.keep_generations)
 }
 
 fn write_secrets(
@@ -216,21 +221,58 @@ fn publish_generation(
     link: &Path,
     dir: &Path,
     phase: &str,
+    keep_generations: usize,
 ) -> Result<()> {
-    let previous = fs::read_link(link).ok();
-    let parent = link.parent().context("missing symlink parent")?;
-    let temp_link = tempfile::tempdir_in(parent)?;
+    let link = std::path::absolute(link)?;
+    let parent = files::parent_dir(&link);
+    files::secure_dir(parent, false, false)?;
+    let previous = fs::read_link(&link).ok();
+    let temp_link = files::private_tempdir().tempdir_in(parent)?;
     let next = temp_link.path().join("next");
     symlink(stage.path(), &next)?;
-    fs::rename(&next, link)?;
-    let _ = stage.keep();
-    if let Some(previous) = previous
-        && previous.parent() == Some(dir)
-        && previous
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().starts_with(&format!(".{phase}-")))
-    {
-        fs::remove_dir_all(previous)?;
+    fs::set_permissions(stage.path(), fs::Permissions::from_mode(0o751))?;
+    fs::rename(&next, &link)?;
+    let current = stage.keep();
+    if keep_generations > 0 {
+        prune_generations(
+            dir,
+            phase,
+            &current,
+            previous.as_deref(),
+            keep_generations - 1,
+        )?;
+    }
+    Ok(())
+}
+
+fn prune_generations(
+    dir: &Path,
+    phase: &str,
+    current: &Path,
+    previous: Option<&Path>,
+    keep_old: usize,
+) -> Result<()> {
+    let prefix = format!(".{phase}-");
+    let mut generations = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path != current
+            && entry.file_name().to_string_lossy().starts_with(&prefix)
+            && entry.file_type()?.is_dir()
+        {
+            generations.push((
+                previous == Some(path.as_path()),
+                entry.metadata()?.modified()?,
+                path,
+            ));
+        }
+    }
+    // Keep the previous symlink target first, even if directory timestamps tie.
+    generations.sort_unstable_by(|a, b| b.cmp(a));
+    for (_, _, path) in generations.into_iter().skip(keep_old) {
+        fs::remove_dir_all(&path)
+            .with_context(|| format!("pruning generation {}", path.display()))?;
     }
     Ok(())
 }
@@ -253,9 +295,13 @@ impl Access {
                 .with_context(|| format!("unknown group {}", self.group))?
                 .gid
         };
-        files::write(path, contents, 0o600)?;
-        chown(path, Some(uid), Some(gid))?;
-        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+        let file = files::stage(files::parent_dir(path), contents, 0o600)?;
+        fchown(file.as_file(), Some(uid), Some(gid))?;
+        file.as_file()
+            .set_permissions(fs::Permissions::from_mode(mode))?;
+        file.as_file().sync_all()?;
+        file.persist(path)
+            .with_context(|| format!("writing {}", path.display()))?;
         Ok(())
     }
 }

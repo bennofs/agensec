@@ -381,8 +381,24 @@ impl<'a> Repository<'a> {
             payload_hash: hex::encode(Sha256::digest(payload)),
         };
         let path = self.path(secret, "age");
-        fs::create_dir_all(files::parent_dir(&path))?;
-        files::write(&path, data, 0o644)?;
+        let parent = files::parent_dir(&path);
+        fs::create_dir_all(parent)?;
+        let ciphertext = files::stage(parent, data, 0o644)?;
+        let dir = File::open(parent)?;
+        let metadata_path = self.path(secret, "json");
+        match fs::remove_file(&metadata_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("removing {}", metadata_path.display()));
+            }
+        }
+        // Make the metadata removal durable before publishing the replacement.
+        dir.sync_all()?;
+        ciphertext
+            .persist(&path)
+            .with_context(|| format!("writing {}", path.display()))?;
+        dir.sync_all()?;
         self.write_metadata(secret, &metadata)?;
         Ok(metadata)
     }
@@ -446,8 +462,9 @@ fn editor(plaintext: &[u8], name: &str) -> Result<Zeroizing<Vec<u8>>> {
     let args = shell_words::split(&editor)?;
     let (command, args) = args.split_first().context("empty editor command")?;
     let shared_memory = Path::new("/dev/shm");
-    files::require_tmpfs(shared_memory)?;
-    let dir = tempfile::tempdir_in(shared_memory)
+    files::secure_dir(shared_memory, false, true)?;
+    let dir = files::private_tempdir()
+        .tempdir_in(shared_memory)
         .context("creating a private editor directory in /dev/shm")?;
     let path = dir.path().join(name);
     files::write(&path, plaintext, 0o600)?;

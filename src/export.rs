@@ -90,11 +90,6 @@ pub(super) fn export(
     }
     match exported {
         ExportedSecret::Seed(seed) => files::write_seed(output, &seed, tmpfs),
-        ExportedSecret::Bytes(bytes) => {
-            if tmpfs {
-                files::require_tmpfs(files::parent_dir(output))?;
-            }
-            files::write(output, &bytes, 0o600)
-        }
+        ExportedSecret::Bytes(bytes) => files::write_private(output, &bytes, false, tmpfs),
     }
 }

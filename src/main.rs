@@ -132,9 +132,7 @@ fn run(cli: Cli) -> Result<()> {
             inventory::component(name)?;
             let generator = serde_json::from_str(generator)?;
             let key = derive::generate(&seed, derive::host_scope(hostname), name, &generator)?;
-            let parent = output.parent().context("missing output parent directory")?;
-            files::private_dir(parent)?;
-            files::write(output, &key.private, 0o600)
+            files::write_private(output, &key.private, true, false)
         }
     }
 }

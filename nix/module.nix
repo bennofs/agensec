@@ -201,6 +201,7 @@ let
         runtimeDir
         secretsPath
         usersPath
+        keepGenerations
         ;
       inherit templates;
       secrets = lib.mapAttrs (
@@ -283,6 +284,11 @@ in
         type = types.str;
         default = "/run/agensec";
         description = "Directory holding secret generations on tmpfs.";
+      };
+      keepGenerations = mkOption {
+        type = types.ints.unsigned;
+        default = 2;
+        description = "Number of generations to keep per activation phase, including the current generation. Set to 0 to disable pruning.";
       };
       secretsPath = mkOption {
         type = types.str;

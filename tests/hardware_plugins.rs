@@ -41,7 +41,10 @@ fn pq_file_keys_can_be_recovered_over_the_age_identity_plugin_protocol() {
         ("fido2-hmac", &xwing as &dyn Recipient, "mlkem768x25519"),
         ("yubikey", &tagged as &dyn Recipient, "mlkem768p256tagv2"),
     ] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
         let secrets = dir.path().join("secrets/host-test");
         fs::create_dir_all(&secrets).unwrap();
         let plugin = dir.path().join(format!("age-plugin-{name}"));
