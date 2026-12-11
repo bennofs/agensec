@@ -1,7 +1,9 @@
 use std::{
     cell::RefCell,
+    env,
+    fs::File,
     io::{self, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use age::{DecryptError, Identity, Recipient, cli_common::UiCallbacks, secrecy::ExposeSecret};
@@ -19,10 +21,13 @@ const MAGIC: &[u8] = b"age-encryption.org/v1\n";
 pub type Identities = Vec<Box<dyn Identity + Send + Sync>>;
 
 pub fn identities(paths: &[PathBuf]) -> Result<Identities> {
+    let default_path = paths.is_empty().then(default_identity_path).flatten();
     let mut identities = Vec::new();
-    for path in paths {
-        let file =
-            std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    for path in paths.iter().chain(default_path.iter()) {
+        let file = match File::open(path) {
+            Err(error) if paths.is_empty() && error.kind() == io::ErrorKind::NotFound => continue,
+            result => result.with_context(|| format!("opening {}", path.display()))?,
+        };
         identities.extend(
             age::IdentityFile::from_buffer(io::BufReader::new(file))?
                 .with_callbacks(UiCallbacks)
@@ -30,6 +35,18 @@ pub fn identities(paths: &[PathBuf]) -> Result<Identities> {
         );
     }
     Ok(identities)
+}
+
+fn default_identity_path() -> Option<PathBuf> {
+    env::var_os("XDG_CONFIG_HOME")
+        .filter(|dir| Path::new(dir).is_absolute())
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var_os("HOME")
+                .filter(|dir| Path::new(dir).is_absolute())
+                .map(|dir| PathBuf::from(dir).join(".config"))
+        })
+        .map(|dir| dir.join("agensec/identity.txt"))
 }
 
 pub fn recipient(value: &str) -> Result<Box<dyn Recipient>> {

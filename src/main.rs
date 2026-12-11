@@ -33,6 +33,7 @@ struct Cli {
     inventory: Option<PathBuf>,
     #[arg(long, global = true, default_value = "secrets")]
     secrets_dir: PathBuf,
+    /// Use this age identity file instead of the default config identity.
     #[arg(short = 'i', long, global = true)]
     identity: Vec<PathBuf>,
     #[command(subcommand)]

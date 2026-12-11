@@ -39,4 +39,7 @@ On first install, provision the exported seed as the root-only file `/var/lib/ag
 agensec -i /secure/master.agekey edit secrets/host-alpha/api-token.age
 ```
 
-Pass `-i` to `update` when it needs access to an existing secret, such as when changing recipients.
+By default, `update`, `edit`, and `export` use the age identity at
+`$XDG_CONFIG_HOME/agensec/identity.txt`, with `~/.config/agensec/identity.txt`
+as the default when `XDG_CONFIG_HOME` is unset, empty, or relative. Pass one
+or more `-i` options to use other identity files.

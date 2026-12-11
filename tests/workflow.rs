@@ -227,6 +227,32 @@ fn host_and_collection_lifecycle() {
         fs::read(&host_seed).unwrap()
     );
     assert_eq!(fs::metadata(&host_seed).unwrap().len(), 32);
+    fs::create_dir_all(ws.path(".config/agensec")).unwrap();
+    fs::copy(ws.path("master-a"), ws.path(".config/agensec/identity.txt")).unwrap();
+    let export = ["export", "secrets/host-alpha/seed.age"];
+    let default_seed = success(
+        ws.command(&export)
+            .env("XDG_CONFIG_HOME", ws.path(".config"))
+            .env("HOME", ws.path("unused-home"))
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(default_seed, fs::read(&host_seed).unwrap());
+    let fallback_seed = success(
+        ws.command(&export)
+            .env_remove("XDG_CONFIG_HOME")
+            .env("HOME", ws.root.path())
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(fallback_seed, default_seed);
+    let explicit = ws
+        .command(&["-i", "master-b"])
+        .args(export)
+        .env("XDG_CONFIG_HOME", ws.path(".config"))
+        .output()
+        .unwrap();
+    assert!(!explicit.status.success());
     let recovery_stage = tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in("/dev/shm")
