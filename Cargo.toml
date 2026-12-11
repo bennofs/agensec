@@ -1,0 +1,39 @@
+[package]
+name = "agensec"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+age = { version = "0.13", default-features = false, features = ["cli-common", "plugin"] }
+age-core = "0.13"
+anyhow = "1"
+base64 = "0.22"
+bech32 = "0.12"
+blake3 = { version = "1", features = ["zeroize"] }
+clap = { version = "4", features = ["derive"] }
+cookie-factory = "0.3"
+getrandom = "0.3"
+hex = "0.4"
+hmac = "0.12"
+nix = { version = "0.31", features = ["fs", "user"] }
+rand_chacha = "0.3"
+rand_core = "0.6"
+region = "4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+shell-words = "1"
+ssh-key = { version = "0.6", features = ["crypto"] }
+tempfile = "3"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+zeroize = "1"
+
+[dev-dependencies]
+hpke = { version = "0.15", default-features = false, features = ["mlkem", "nistp"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.dev.package.num-bigint-dig]
+opt-level = 3

@@ -1,0 +1,643 @@
+use std::{
+    fs,
+    io::{Read, Write},
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+};
+
+use age::secrecy::ExposeSecret;
+use serde_json::{Value, json};
+
+struct Workspace {
+    root: tempfile::TempDir,
+    editor: PathBuf,
+}
+
+impl Workspace {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let editor = root.path().join("editor");
+        fs::write(
+            &editor,
+            r#"#!/bin/sh
+case "$1" in /dev/shm/*) ;; *) exit 1 ;; esac
+[ "${1%/*}" = "$TMPDIR" ] || exit 1
+[ "$TMPDIR" = "$XDG_STATE_HOME" ] || exit 1
+printf 'initial external secret' > "$1"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&editor, fs::Permissions::from_mode(0o700)).unwrap();
+        Self { root, editor }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.root.path().join(name)
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_agensec"));
+        command
+            .current_dir(self.root.path())
+            .env_remove("VISUAL")
+            .env("EDITOR", &self.editor)
+            .args(args);
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Vec<u8> {
+        success(self.command(args).output().unwrap())
+    }
+
+    fn admin(&self, args: &[&str]) -> Vec<u8> {
+        success(
+            self.command(&[
+                "--inventory",
+                "inventory.json",
+                "-i",
+                "master-a",
+                "-i",
+                "master-b",
+            ])
+            .args(args)
+            .output()
+            .unwrap(),
+        )
+    }
+
+    fn plaintext(
+        &self,
+        file: &str,
+        identity: &age::pq::Identity,
+    ) -> Result<Vec<u8>, age::DecryptError> {
+        let data = fs::read(self.path(file)).unwrap();
+        let mut bytes = vec![];
+        age::Decryptor::new_buffered(data.as_slice())?
+            .decrypt([identity as &dyn age::Identity].into_iter())?
+            .read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn seed(&self, directory: &str) -> PathBuf {
+        let output = self.path(&format!("extra-files/{directory}/var/lib/agensec/seed"));
+        self.run(&[
+            "-i",
+            "master-a",
+            "-i",
+            "master-b",
+            "export",
+            &format!("secrets/{directory}/seed.age"),
+            "--output",
+            output.to_str().unwrap(),
+        ]);
+        output
+    }
+
+    fn payload(&self, stem: &str) -> Vec<u8> {
+        self.run(&["payload", &format!("secrets/{stem}.age")])
+    }
+
+    fn meta(&self, stem: &str) -> Value {
+        serde_json::from_slice(&fs::read(self.path(&format!("secrets/{stem}.json"))).unwrap())
+            .unwrap()
+    }
+
+    fn public(&self, stem: &str) -> String {
+        self.meta(stem)["publicKey"].as_str().unwrap().to_owned()
+    }
+
+    fn inventory(&self, value: &Value) {
+        let mut inventory = value.clone();
+        for host in inventory.as_object_mut().unwrap().values_mut() {
+            host["identityName"] = json!("age");
+            let secrets = host["secrets"].as_object_mut().unwrap();
+            for (name, kind) in [
+                ("age", "age"),
+                ("ssh_host_ed25519_key", "ed25519-ssh"),
+                ("ssh_host_ecdsa_key", "ecdsa-ssh"),
+                ("ssh_host_rsa_key", "rsa-ssh"),
+                ("initrd-ssh_host_ed25519_key", "ed25519-ssh"),
+            ] {
+                secrets.insert(name.into(), json!({(kind): {}}));
+            }
+        }
+        fs::write(
+            self.path("inventory.json"),
+            serde_json::to_vec(&inventory).unwrap(),
+        )
+        .unwrap();
+    }
+}
+
+fn success(output: Output) -> Vec<u8> {
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}
+
+fn public_ssh(private: &Path) -> Vec<u8> {
+    success(
+        Command::new("ssh-keygen")
+            .arg("-y")
+            .arg("-f")
+            .arg(private)
+            .output()
+            .unwrap(),
+    )
+}
+
+#[test]
+fn host_and_collection_lifecycle() {
+    let ws = Workspace::new();
+    let master_a = age::pq::Identity::generate();
+    let master_b = age::pq::Identity::generate();
+    for (name, identity) in [("master-a", &master_a), ("master-b", &master_b)] {
+        fs::write(
+            ws.path(name),
+            format!("{}\n", identity.to_string().expose_secret()),
+        )
+        .unwrap();
+    }
+    let collection = json!({"shared": {"secrets": {
+        "api-key": {"prompt": {}},
+        "vpn": {"x25519-wg": {}},
+        "password": {"password": {}}
+    }}});
+    let mut inventory = json!({"alpha": {
+        "hostname": "alpha", "masterRecipients": [master_a.to_public().to_string()],
+        "secrets": {"luks": {"password": {"length": 48}}, "external": {"prompt": {}}, "signing": {"ed25519-ssh": {}}},
+        "collections": collection
+    }});
+    ws.inventory(&inventory);
+    inventory["alpha"]["secrets"]["seed"] = json!({"hex": {}});
+    ws.inventory(&inventory);
+    let rejected = ws
+        .command(&["--inventory", "inventory.json", "update"])
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("reserved secret name seed"));
+    inventory["alpha"]["secrets"]
+        .as_object_mut()
+        .unwrap()
+        .remove("seed");
+    ws.inventory(&inventory);
+    inventory["alpha"]["scope"] = json!("custom");
+    ws.inventory(&inventory);
+    let invalid_scope = ws
+        .command(&["--inventory", "inventory.json", "update"])
+        .output()
+        .unwrap();
+    assert!(!invalid_scope.status.success());
+    assert!(String::from_utf8_lossy(&invalid_scope.stderr).contains("unknown field `scope`"));
+    inventory["alpha"].as_object_mut().unwrap().remove("scope");
+    inventory["alpha"]["collections"]["shared"]["scope"] = json!("custom");
+    ws.inventory(&inventory);
+    let invalid_collection = ws
+        .command(&["--inventory", "inventory.json", "update"])
+        .output()
+        .unwrap();
+    assert!(!invalid_collection.status.success());
+    assert!(String::from_utf8_lossy(&invalid_collection.stderr).contains("unknown field `scope`"));
+    inventory["alpha"]["collections"]["shared"]
+        .as_object_mut()
+        .unwrap()
+        .remove("scope");
+
+    ws.inventory(&inventory);
+    ws.admin(&["update"]);
+
+    let host_seed = ws.seed("host-alpha");
+    assert_eq!(
+        fs::metadata(&host_seed).unwrap().permissions().mode() & 0o777,
+        0o400
+    );
+    assert_eq!(
+        ws.plaintext("secrets/host-alpha/seed.age", &master_a)
+            .unwrap(),
+        fs::read(&host_seed).unwrap()
+    );
+    assert_eq!(fs::metadata(&host_seed).unwrap().len(), 32);
+    let recovery_stage = tempfile::tempdir_in("/dev/shm").unwrap();
+    let output = recovery_stage.path().join("root/var/lib/agensec/seed");
+    let args = [
+        "-i",
+        "master-a",
+        "export",
+        "secrets/host-alpha/seed.age",
+        "--tmpfs",
+        "--output",
+        output.to_str().unwrap(),
+    ];
+    ws.run(&args);
+    ws.run(&args);
+    assert_eq!(fs::read(&output).unwrap(), fs::read(&host_seed).unwrap());
+    assert_eq!(
+        ws.run(&[
+            "-i",
+            "master-a",
+            "export",
+            "secrets/host-alpha/seed.age",
+            "--output",
+            "-"
+        ]),
+        fs::read(&host_seed).unwrap()
+    );
+    fs::set_permissions(&output, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut different_seed = fs::read(&host_seed).unwrap();
+    different_seed[0] ^= 1;
+    fs::write(&output, &different_seed).unwrap();
+    let refused = ws.command(&args).output().unwrap();
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("refusing to replace a different seed")
+    );
+    assert_eq!(fs::read(&output).unwrap(), different_seed);
+
+    let disk_password = ws.admin(&["export", "secrets/host-alpha/seed.age", "luks"]);
+    assert_eq!(disk_password.len(), 49);
+    let disk_stage = tempfile::tempdir_in("/dev/shm").unwrap();
+    let disk_key = disk_stage.path().join("disk.pass");
+    ws.admin(&[
+        "export",
+        "secrets/host-alpha/seed.age",
+        "luks",
+        "--tmpfs",
+        "--output",
+        disk_key.to_str().unwrap(),
+    ]);
+    assert_eq!(fs::read(&disk_key).unwrap(), disk_password);
+    if Command::new("cryptsetup").arg("--version").output().is_ok() {
+        check_luks_password(disk_stage.path(), &disk_password);
+    }
+    fs::remove_file(disk_key).unwrap();
+    assert!(!ws.path("secrets/host-alpha/luks.age").exists());
+    assert!(!ws.path("secrets/host-alpha/signing.age").exists());
+    let seed_meta = ws.meta("host-alpha/seed");
+    assert!(seed_meta["headerHash"].is_string());
+    assert!(seed_meta["recipients"].is_array());
+    assert!(seed_meta["payloadHash"].is_string());
+    assert_eq!(
+        ws.meta("host-alpha/luks"),
+        json!({"payloadHash": seed_meta["payloadHash"]})
+    );
+    assert_eq!(
+        ws.meta("host-alpha/signing")["payloadHash"],
+        seed_meta["payloadHash"]
+    );
+    assert!(!ws.path("secrets/host-alpha/signing.pub").exists());
+    assert!(ws.public("host-alpha/signing").starts_with("ssh-ed25519 "));
+    assert!(ws.public("host-alpha/age").starts_with("age1pq1"));
+    for (algorithm, public_format) in [
+        ("ed25519", "ssh-ed25519"),
+        ("ecdsa", "ecdsa-sha2-nistp256"),
+        ("rsa", "ssh-rsa"),
+    ] {
+        assert!(
+            ws.public(&format!("host-alpha/ssh_host_{algorithm}_key"))
+                .starts_with(public_format)
+        );
+    }
+
+    let initrd_key = ws.path("initrd/ssh_host_ed25519_key");
+    ws.run(&[
+        "derive-file",
+        "alpha",
+        "--name",
+        "initrd-ssh_host_ed25519_key",
+        "--generator",
+        r#"{"ed25519-ssh": {}}"#,
+        "--seed-file",
+        host_seed.to_str().unwrap(),
+        "--output",
+        initrd_key.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        public_ssh(&initrd_key).trim_ascii_end(),
+        ws.public("host-alpha/initrd-ssh_host_ed25519_key")
+            .as_bytes()
+    );
+    assert_ne!(
+        public_ssh(&initrd_key).trim_ascii_end(),
+        ws.public("host-alpha/ssh_host_ed25519_key").as_bytes()
+    );
+    assert_eq!(
+        fs::read_dir(initrd_key.parent().unwrap()).unwrap().count(),
+        1
+    );
+
+    let api_payload = ws.payload("collection-shared/api-key");
+    let seed_payload = ws.payload("collection-shared/seed");
+    let public = ws.public("collection-shared/vpn");
+    let initial_api = fs::read(ws.path("secrets/collection-shared/api-key.age")).unwrap();
+    let collection_seed = ws
+        .plaintext("secrets/collection-shared/seed.age", &master_a)
+        .unwrap();
+    assert!(
+        ws.plaintext("secrets/collection-shared/seed.age", &master_b)
+            .is_err()
+    );
+    assert_eq!(
+        ws.plaintext("secrets/collection-shared/api-key.age", &master_a)
+            .unwrap(),
+        b"initial external secret"
+    );
+    assert!(!ws.path("secrets/collection-shared/vpn.age").exists());
+    assert_eq!(
+        ws.run(&[
+            "-i",
+            "master-a",
+            "export",
+            "secrets/collection-shared/api-key.age",
+            "--output",
+            "-"
+        ]),
+        b"initial external secret"
+    );
+    let missing = ws
+        .command(&[
+            "-i",
+            "master-a",
+            "export",
+            "secrets/host-alpha/luks.age",
+            "--output",
+            "-",
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    let overwrite = ws
+        .command(&[
+            "-i",
+            "master-a",
+            "export",
+            "secrets/collection-shared/api-key.age",
+            "--output",
+            "secrets/collection-shared/api-key.age",
+        ])
+        .output()
+        .unwrap();
+    assert!(!overwrite.status.success());
+    assert_eq!(
+        fs::read(ws.path("secrets/collection-shared/api-key.age")).unwrap(),
+        initial_api
+    );
+
+    ws.admin(&["update"]);
+    assert_eq!(
+        initial_api,
+        fs::read(ws.path("secrets/collection-shared/api-key.age")).unwrap()
+    );
+
+    inventory["beta"] = json!({"hostname": "beta-west", "masterRecipients": [master_b.to_public().to_string()], "secrets": {}, "collections": collection});
+    ws.inventory(&inventory);
+    let unapproved = ws
+        .command(&[
+            "--inventory",
+            "inventory.json",
+            "-i",
+            "master-a",
+            "-i",
+            "master-b",
+            "update",
+        ])
+        .output()
+        .unwrap();
+    assert!(!unapproved.status.success());
+    assert_eq!(
+        initial_api,
+        fs::read(ws.path("secrets/collection-shared/api-key.age")).unwrap()
+    );
+    ws.admin(&["update", "--accept-recipient-changes"]);
+    assert_eq!(ws.payload("collection-shared/seed"), seed_payload);
+    assert_eq!(ws.payload("collection-shared/api-key"), api_payload);
+    assert_eq!(ws.public("collection-shared/vpn"), public);
+    assert_eq!(
+        ws.plaintext("secrets/collection-shared/seed.age", &master_b)
+            .unwrap(),
+        collection_seed
+    );
+    assert_ne!(
+        initial_api,
+        fs::read(ws.path("secrets/collection-shared/api-key.age")).unwrap()
+    );
+    assert_ne!(
+        fs::read(ws.seed("host-beta-west")).unwrap(),
+        fs::read(&host_seed).unwrap()
+    );
+
+    fs::write(&ws.editor, "#!/bin/sh\nexit 0\n").unwrap();
+    ws.admin(&[
+        "edit",
+        ws.path("secrets/collection-shared/api-key.age")
+            .to_str()
+            .unwrap(),
+    ]);
+    assert_eq!(ws.payload("collection-shared/api-key"), api_payload);
+    fs::write(&ws.editor, "#!/bin/sh\nprintf 'rotated secret' > \"$1\"\n").unwrap();
+    ws.admin(&[
+        "edit",
+        ws.path("secrets/collection-shared/api-key.age")
+            .to_str()
+            .unwrap(),
+    ]);
+    let rotated_payload = ws.payload("collection-shared/api-key");
+    assert_ne!(rotated_payload, api_payload);
+    assert_eq!(
+        ws.plaintext("secrets/collection-shared/api-key.age", &master_b)
+            .unwrap(),
+        b"rotated secret"
+    );
+
+    inventory.as_object_mut().unwrap().remove("beta");
+    ws.inventory(&inventory);
+    ws.admin(&["update", "--accept-recipient-changes"]);
+    assert_eq!(ws.payload("collection-shared/api-key"), rotated_payload);
+    assert!(
+        ws.plaintext("secrets/collection-shared/api-key.age", &master_b)
+            .is_err()
+    );
+    assert_eq!(
+        ws.admin(&[
+            "export",
+            "secrets/host-alpha/seed.age",
+            "luks",
+            "--output",
+            "-"
+        ]),
+        disk_password
+    );
+
+    inventory["alpha"]["masterRecipients"] = json!([master_b.to_public().to_string()]);
+    ws.inventory(&inventory);
+    let host_files =
+        ["seed", "external"].map(|name| ws.path(&format!("secrets/host-alpha/{name}.age")));
+    let originals = host_files.each_ref().map(|path| fs::read(path).unwrap());
+    let refused = ws
+        .command(&["--inventory", "inventory.json", "-i", "master-a", "update"])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr)
+            .contains("Recipient changes for host-alpha/seed.age")
+    );
+    for (path, original) in host_files.iter().zip(originals) {
+        assert_eq!(fs::read(path).unwrap(), original);
+    }
+    ws.admin(&["update", "--accept-recipient-changes"]);
+    for name in ["seed", "external"] {
+        let path = format!("secrets/host-alpha/{name}.age");
+        assert!(ws.plaintext(&path, &master_b).is_ok());
+        assert!(ws.plaintext(&path, &master_a).is_err());
+    }
+
+    inventory["alpha"]["secrets"]["luks"]["password"]["generation"] = json!(2);
+    ws.inventory(&inventory);
+    assert_ne!(
+        ws.admin(&[
+            "export",
+            "secrets/host-alpha/seed.age",
+            "luks",
+            "--output",
+            "-"
+        ]),
+        disk_password
+    );
+}
+
+fn check_luks_password(dir: &Path, password: &[u8]) {
+    let image = dir.join("luks.img");
+    fs::File::create(&image)
+        .unwrap()
+        .set_len(32 * 1024 * 1024)
+        .unwrap();
+    let run = |args: &[&str], input: &[u8]| {
+        let mut child = Command::new("cryptsetup")
+            .args(args)
+            .arg(&image)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        success(child.wait_with_output().unwrap());
+    };
+    run(
+        &[
+            "luksFormat",
+            "--batch-mode",
+            "--disable-locks",
+            "--type",
+            "luks2",
+            "--pbkdf",
+            "pbkdf2",
+            "--pbkdf-force-iterations",
+            "1000",
+            "--key-file",
+            "-",
+        ],
+        password.strip_suffix(b"\n").unwrap(),
+    );
+    run(&["open", "--disable-locks", "--test-passphrase"], password);
+}
+
+#[test]
+fn collection_activation_uses_its_own_seed_and_the_member_host_identity() {
+    let ws = Workspace::new();
+    let admin = age::pq::Identity::generate();
+    let inventory = json!({"ops": {
+        "hostname": "ops", "masterRecipients": [admin.to_public().to_string()],
+        "identityName": "decrypt", "secrets": {"decrypt": {"age": {}}},
+        "collections": {"ops": {"secrets": {
+            "token": {"password": {}}, "other": {"hex": {}}
+        }}}
+    }});
+    fs::write(
+        ws.path("inventory.json"),
+        serde_json::to_vec(&inventory).unwrap(),
+    )
+    .unwrap();
+    fs::write(ws.path("admin"), admin.to_string().expose_secret()).unwrap();
+    ws.run(&["--inventory", "inventory.json", "-i", "admin", "update"]);
+    let key = ws.run(&[
+        "--inventory",
+        "inventory.json",
+        "-i",
+        "admin",
+        "export",
+        "secrets/host-ops/seed.age",
+        "decrypt",
+    ]);
+    fs::write(ws.path("key"), key).unwrap();
+    assert_ne!(
+        ws.plaintext("secrets/host-ops/seed.age", &admin).unwrap(),
+        ws.plaintext("secrets/collection-ops/seed.age", &admin)
+            .unwrap()
+    );
+    ws.run(&[
+        "-i",
+        "admin",
+        "export",
+        "secrets/host-ops/seed.age",
+        "--output",
+        "private/seed",
+    ]);
+    let access_user = nix::unistd::User::from_uid(nix::unistd::geteuid())
+        .unwrap()
+        .unwrap()
+        .name;
+    let access_group = nix::unistd::Group::from_gid(nix::unistd::getegid())
+        .unwrap()
+        .unwrap()
+        .name;
+    let manifest = json!({
+        "hostname": "ops", "identityName": "decrypt", "identityGenerator": {"age": {}},
+        "seedFile": "private/seed", "runtimeDir": ws.path("runtime"), "secretsPath": ws.path("installed"),
+        "usersPath": ws.path("early"), "templates": {},
+        "secrets": {"token": {"collection": "ops", "name": "token", "generator":{"password": {}},
+            "encryptedSeed": "secrets/collection-ops/seed.age", "neededForUsers": false,
+            "owner": access_user, "group": access_group, "mode":"0400"}}
+    });
+    fs::write(
+        ws.path("manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    ws.run(&["activate", "manifest.json"]);
+    for name in ["token", "other"] {
+        let value = ws.run(&[
+            "--inventory",
+            "inventory.json",
+            "-i",
+            "key",
+            "export",
+            "secrets/collection-ops/seed.age",
+            name,
+        ]);
+        assert!(!value.is_empty());
+        if name == "token" {
+            assert_eq!(fs::read(ws.path("installed/token")).unwrap(), value);
+        }
+    }
+    let before = fs::read(ws.path("secrets/collection-ops/seed.age")).unwrap();
+    ws.run(&[
+        "--inventory",
+        "inventory.json",
+        "-i",
+        "admin",
+        "-i",
+        "key",
+        "update",
+    ]);
+    assert_eq!(
+        fs::read(ws.path("secrets/collection-ops/seed.age")).unwrap(),
+        before
+    );
+}
