@@ -5,7 +5,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rand_chacha::ChaCha20Rng;
 use rand_core::SeedableRng;
-use serde::{Deserialize, Deserializer, de::Error};
+use serde::{Deserialize, Deserializer, Serialize, de::Error};
 use ssh_key::{Algorithm, EcdsaCurve, LineEnding, PrivateKey};
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, Zeroizing};
@@ -56,7 +56,7 @@ impl Drop for Seed {
 }
 
 // The single tag and its options match the Nix generator declaration.
-#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Generator {
     Prompt {},
@@ -75,14 +75,14 @@ pub enum Generator {
     Age(KeyOptions),
 }
 
-#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct KeyOptions {
     #[serde(default = "first_generation")]
     generation: NonZeroU64,
 }
 
-#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ByteOptions {
     #[serde(default = "first_generation")]
@@ -91,7 +91,7 @@ pub struct ByteOptions {
     entropy_bytes: usize,
 }
 
-#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PasswordOptions {
     #[serde(default = "first_generation")]
@@ -210,6 +210,15 @@ pub fn age_identity(
         anyhow::bail!("the identity must use the age generator");
     };
     pq_identity(stream(seed, scope, name, "age", options.generation)?)
+}
+
+impl Generator {
+    pub fn has_public_key(&self) -> bool {
+        matches!(
+            self,
+            Self::Age(_) | Self::Ed25519(_) | Self::Ecdsa(_) | Self::Rsa(_) | Self::WireGuard(_)
+        )
+    }
 }
 
 pub struct Material {

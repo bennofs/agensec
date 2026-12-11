@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::{
-    derive::{self, Scope, ScopeKind, Seed},
+    derive::{self, Generator, Scope, ScopeKind, Seed},
     envelope::{self, Identities},
     files,
     inventory::{self, Host, Inventory},
@@ -86,13 +86,15 @@ struct Metadata {
     payload_hash: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DerivedMetadata {
     // Derived secrets share their seed backup's ciphertext payload.
     payload_hash: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     public_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    generator: Option<Generator>,
 }
 
 #[derive(Deserialize)]
@@ -129,7 +131,20 @@ impl<'a> Repository<'a> {
         let mut updates = Vec::new();
         for config in inventory.scope_configs() {
             let scope = config.id.scope();
-            let seed = self.load_or_generate_seed(scope)?;
+            let backup = SecretPath::seed(scope);
+            let existing_backup = files::optional(&self.path(backup, "age"))?;
+            let payload_hash = existing_backup
+                .as_deref()
+                .map(|data| {
+                    Ok::<_, anyhow::Error>(hex::encode(Sha256::digest(envelope::payload(data)?)))
+                })
+                .transpose()?;
+            let mut seed = if existing_backup.is_none() {
+                Some(derive::random_seed()?)
+            } else {
+                None
+            };
+            let mut host_identity = None;
             let recipients = inventory.recipients(config, |host| {
                 let name = &host.config.id.owner;
                 if let Some(key) = public_keys.get(name) {
@@ -139,15 +154,31 @@ impl<'a> Repository<'a> {
                     host.config.id == config.id,
                     "missing recipient for host {name}"
                 );
-                let key = self.host_recipient(host, Some(&seed))?;
+                let metadata = self.derived_metadata(
+                    SecretPath {
+                        scope,
+                        name: &host.identity,
+                    },
+                    &config.secrets[&host.identity],
+                    payload_hash.as_deref(),
+                    &mut seed,
+                )?;
+                let key = metadata
+                    .public_key
+                    .clone()
+                    .context("missing host public key")?;
+                envelope::recipient(&key)?;
+                host_identity = Some((host.identity.clone(), metadata));
                 public_keys.insert(name.clone(), key.clone());
                 Ok(key)
             })?;
-            let backup = SecretPath::seed(scope);
             let backup_meta = match self.plan_encrypted(backup, &recipients, &mut updates)? {
                 Some(metadata) => metadata,
                 None => {
-                    let data = envelope::encrypt(seed.as_ref(), &recipients)?;
+                    let data = envelope::encrypt(
+                        seed.as_ref().context("missing new seed")?.as_ref(),
+                        &recipients,
+                    )?;
                     let metadata = encrypted_metadata(&data, &recipients)?;
                     updates.push(Update::Seed(backup, data, recipients.clone()));
                     metadata
@@ -169,10 +200,18 @@ impl<'a> Repository<'a> {
                         secret.relative("age").display()
                     );
                     let path = self.path(secret, "json");
-                    let data = metadata_json(&DerivedMetadata {
-                        payload_hash: backup_meta.payload_hash.clone(),
-                        public_key: derive::generate(&seed, scope, name, generator)?.public_key,
-                    })?;
+                    let mut metadata =
+                        match host_identity.take_if(|(identity, _)| identity.as_str() == name) {
+                            Some((_, metadata)) => metadata,
+                            None => self.derived_metadata(
+                                secret,
+                                generator,
+                                payload_hash.as_deref(),
+                                &mut seed,
+                            )?,
+                        };
+                    metadata.payload_hash.clone_from(&backup_meta.payload_hash);
+                    let data = metadata_json(&metadata)?;
                     if files::optional(&path)?.as_deref() != Some(&data) {
                         updates.push(Update::Metadata(path, data));
                     }
@@ -236,7 +275,7 @@ impl<'a> Repository<'a> {
                     .is_some_and(|generator| generator.is_prompt())
             })
             .with_context(|| format!("{} is not a declared prompt secret", path.display()))?;
-        let recipients = inventory.recipients(config, |host| self.host_recipient(host, None))?;
+        let recipients = inventory.recipients(config, |host| self.host_recipient(host))?;
         let data = fs::read(&path).context("run update to initialize the secret")?;
         let metadata = self
             .metadata(secret)?
@@ -296,16 +335,9 @@ impl<'a> Repository<'a> {
         Ok(derive::generate(&seed, secret.scope, secret.name, generator)?.private)
     }
 
-    fn host_recipient(&self, host: &Host, seed: Option<&Seed>) -> Result<String> {
+    fn host_recipient(&self, host: &Host) -> Result<String> {
         let scope = host.config.id.scope();
         let name = &host.identity;
-        if let Some(seed) = seed {
-            return Ok(
-                derive::age_identity(seed, scope, name, &host.config.secrets[name])?
-                    .to_public()
-                    .to_string(),
-            );
-        }
         match self.stored_metadata(SecretPath { scope, name })? {
             Some(StoredMetadata::Derived(meta)) => meta.public_key,
             _ => None,
@@ -313,13 +345,49 @@ impl<'a> Repository<'a> {
         .context("missing host public key; run update")
     }
 
-    fn load_or_generate_seed(&self, scope: Scope<'_>) -> Result<Seed> {
-        let backup = SecretPath::seed(scope);
-        if self.path(backup, "age").try_exists()? {
-            self.seed(scope)
-        } else {
-            derive::random_seed()
+    fn derived_metadata(
+        &self,
+        secret: SecretPath<'_>,
+        generator: &Generator,
+        payload_hash: Option<&str>,
+        seed: &mut Option<Seed>,
+    ) -> Result<DerivedMetadata> {
+        let mut metadata = DerivedMetadata {
+            payload_hash: payload_hash.unwrap_or_default().into(),
+            public_key: None,
+            generator: None,
+        };
+        if !generator.has_public_key() {
+            return Ok(metadata);
         }
+
+        let cached = match self.stored_metadata(secret)? {
+            Some(StoredMetadata::Derived(cached))
+                if payload_hash == Some(cached.payload_hash.as_str())
+                    && cached.public_key.is_some() =>
+            {
+                Some(cached)
+            }
+            _ => None,
+        };
+        if let Some(cached) = cached
+            && cached.generator.as_ref() == Some(generator)
+        {
+            return Ok(cached);
+        }
+
+        if seed.is_none() {
+            *seed = Some(self.seed(secret.scope)?);
+        }
+        metadata.public_key = derive::generate(
+            seed.as_ref().context("missing seed")?,
+            secret.scope,
+            secret.name,
+            generator,
+        )?
+        .public_key;
+        metadata.generator = Some(generator.clone());
+        Ok(metadata)
     }
 
     fn seed(&self, scope: Scope<'_>) -> Result<Seed> {

@@ -756,3 +756,62 @@ fn collection_activation_uses_its_own_seed_and_the_member_host_identity() {
     }
     assert!(ws.path("secrets/host-ops/README").exists());
 }
+
+#[test]
+fn update_only_requires_identities_for_affected_files() {
+    let ws = Workspace::new();
+    let alpha = age::pq::Identity::generate();
+    let beta = age::pq::Identity::generate();
+    fs::write(ws.path("master-a"), alpha.to_string().expose_secret()).unwrap();
+    let mut inventory = json!({
+        "alpha": {
+            "hostname": "alpha", "masterRecipients": [alpha.to_public().to_string()],
+            "secrets": {}, "collections": {}
+        },
+        "beta": {
+            "hostname": "beta", "masterRecipients": [beta.to_public().to_string()],
+            "secrets": {}, "collections": {"shared": {"secrets": {}}}
+        }
+    });
+    let update = ["--inventory", "inventory.json", "update", "--yes"];
+    ws.inventory(&inventory);
+    ws.run(&update);
+
+    let beta_seed = ws.path("secrets/host-beta/seed.age");
+    let backup = fs::read(&beta_seed).unwrap();
+    inventory["beta"]["secrets"]["external"] = json!({"prompt": {}});
+    inventory["beta"]["collections"]["shared"]["secrets"]["external"] = json!({"prompt": {}});
+    ws.inventory(&inventory);
+    ws.run(&update);
+    ws.run(&update);
+    for scope in ["host-beta", "collection-shared"] {
+        assert_eq!(
+            ws.plaintext(&format!("secrets/{scope}/external.age"), &beta)
+                .unwrap(),
+            b"initial external secret"
+        );
+    }
+
+    inventory["alpha"]["secrets"]["signing"] = json!({"ed25519-ssh": {}});
+    ws.inventory(&inventory);
+    let with_alpha = [
+        "-i",
+        "master-a",
+        "--inventory",
+        "inventory.json",
+        "update",
+        "--yes",
+    ];
+    ws.run(&with_alpha);
+    let original = ws.public("host-alpha/signing");
+    inventory["alpha"]["secrets"]["signing"]["ed25519-ssh"]["generation"] = json!(2);
+    ws.inventory(&inventory);
+    let result = ws.command(&update).output().unwrap();
+    assert!(!result.status.success());
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("opening secrets/host-alpha/seed.age")
+    );
+    ws.run(&with_alpha);
+    assert_ne!(ws.public("host-alpha/signing"), original);
+    assert_eq!(fs::read(beta_seed).unwrap(), backup);
+}
