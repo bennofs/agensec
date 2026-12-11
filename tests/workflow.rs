@@ -575,10 +575,14 @@ fn host_and_collection_lifecycle() {
         .output()
         .unwrap();
     assert!(!refused.status.success());
-    assert!(
-        String::from_utf8_lossy(&refused.stderr)
-            .contains("Recipient changes for host-alpha/seed.age")
-    );
+    let plan = String::from_utf8_lossy(&refused.stderr);
+    assert!(plan.contains("Recipient changes for host-alpha/seed.age"));
+    for (marker, recipient) in [('+', master_b.to_public()), ('-', master_a.to_public())] {
+        let key = recipient.to_string();
+        let abbreviated = format!("  {marker} {}...{}", &key[..16], &key[key.len() - 8..]);
+        assert!(plan.lines().any(|line| line == abbreviated));
+        assert!(!plan.contains(&key));
+    }
     for (path, original) in host_files.iter().zip(originals) {
         assert_eq!(fs::read(path).unwrap(), original);
     }

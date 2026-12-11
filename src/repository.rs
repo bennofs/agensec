@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
-    fs::{self, File, OpenOptions},
-    io::{self, BufRead, Write},
+    fs::{self, File},
+    io,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -104,6 +104,22 @@ enum StoredMetadata {
     Derived(DerivedMetadata),
 }
 
+pub struct UpdatePlan<'a> {
+    updates: Vec<Update<'a>>,
+}
+
+impl UpdatePlan<'_> {
+    pub fn is_empty(&self) -> bool {
+        self.updates.is_empty()
+    }
+
+    pub fn show(&self) {
+        for update in &self.updates {
+            update.show();
+        }
+    }
+}
+
 enum Update<'a> {
     Seed(SecretPath<'a>, Vec<u8>, Vec<String>),
     Prompt(SecretPath<'a>, Vec<String>),
@@ -126,7 +142,7 @@ impl<'a> Repository<'a> {
         })
     }
 
-    pub fn update(&self, inventory: &Inventory, approved: bool) -> Result<()> {
+    pub fn plan_update<'i>(&self, inventory: &'i Inventory) -> Result<UpdatePlan<'i>> {
         let mut public_keys = BTreeMap::new();
         let mut updates = Vec::new();
         for config in inventory.scope_configs() {
@@ -219,16 +235,11 @@ impl<'a> Repository<'a> {
             }
         }
         self.plan_removals(inventory, &mut updates)?;
-        if updates.is_empty() {
-            return Ok(());
-        }
-        for update in &updates {
-            update.show();
-        }
-        if !approved {
-            confirm_changes()?;
-        }
-        for update in updates {
+        Ok(UpdatePlan { updates })
+    }
+
+    pub fn apply_update(&self, plan: UpdatePlan<'_>) -> Result<()> {
+        for update in plan.updates {
             match update {
                 Update::Seed(secret, data, recipients) => {
                     self.record(secret, &data, &recipients)?;
@@ -570,31 +581,28 @@ fn show_recipients(previous: &[String], recipients: &[String]) {
         .iter()
         .filter(|recipient| !previous.contains(recipient))
     {
-        eprintln!("  + {recipient}");
+        eprintln!("  + {}", abbreviate_recipient(recipient));
     }
     for recipient in previous
         .iter()
         .filter(|recipient| !recipients.contains(recipient))
     {
-        eprintln!("  - {recipient}");
+        eprintln!("  - {}", abbreviate_recipient(recipient));
     }
 }
 
-fn confirm_changes() -> Result<()> {
-    let mut tty = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/tty")
-        .context("repository changes require confirmation")?;
-    write!(tty, "Apply all repository changes? [y/N] ")?;
-    tty.flush()?;
-    let mut answer = String::new();
-    io::BufReader::new(tty).read_line(&mut answer)?;
-    ensure!(
-        answer.trim().eq_ignore_ascii_case("y"),
-        "repository changes declined"
-    );
-    Ok(())
+fn abbreviate_recipient(recipient: &str) -> std::borrow::Cow<'_, str> {
+    const PREFIX_LEN: usize = 16;
+    const SUFFIX_LEN: usize = 8;
+    const ELLIPSIS: &str = "...";
+
+    if recipient.len() > PREFIX_LEN + ELLIPSIS.len() + SUFFIX_LEN && recipient.is_ascii() {
+        let prefix = &recipient[..PREFIX_LEN];
+        let suffix = &recipient[recipient.len() - SUFFIX_LEN..];
+        format!("{prefix}{ELLIPSIS}{suffix}").into()
+    } else {
+        recipient.into()
+    }
 }
 
 fn editor(plaintext: &[u8], name: &str) -> Result<Zeroizing<Vec<u8>>> {

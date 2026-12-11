@@ -7,8 +7,8 @@ mod inventory;
 mod repository;
 
 use std::{
-    fs,
-    io::{self, Write},
+    fs::{self, OpenOptions},
+    io::{self, BufRead, Write},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -97,7 +97,17 @@ fn main() -> Result<()> {
 fn run(cli: Cli) -> Result<()> {
     match &cli.action {
         Action::Update { yes } => {
-            Repository::open(&cli.secrets_dir, &cli.identity)?.update(&inventory(&cli)?, *yes)
+            let repository = Repository::open(&cli.secrets_dir, &cli.identity)?;
+            let inventory = inventory(&cli)?;
+            let plan = repository.plan_update(&inventory)?;
+            if plan.is_empty() {
+                return Ok(());
+            }
+            plan.show();
+            if !yes {
+                confirm_changes()?;
+            }
+            repository.apply_update(plan)
         }
         Action::Edit { file, from } => {
             let file = file
@@ -141,6 +151,23 @@ fn run(cli: Cli) -> Result<()> {
             files::write_private(output, &key.private, true, false)
         }
     }
+}
+
+fn confirm_changes() -> Result<()> {
+    let mut tty = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .context("repository changes require confirmation")?;
+    write!(tty, "Apply all repository changes? [y/N] ")?;
+    tty.flush()?;
+    let mut answer = String::new();
+    io::BufReader::new(tty).read_line(&mut answer)?;
+    ensure!(
+        answer.trim().eq_ignore_ascii_case("y"),
+        "repository changes declined"
+    );
+    Ok(())
 }
 
 fn inventory(cli: &Cli) -> Result<Inventory> {
