@@ -33,6 +33,9 @@ git add secrets/
 agensec -i /secure/master.agekey export secrets/host-alpha/seed.age --output /secure/staging/seed
 ```
 
+NixOS builds fail during evaluation if an installed prompt secret or a derived
+collection secret's encrypted seed is missing from `agensec.secretsDir`.
+
 On first install, provision the exported seed as the root-only file `/var/lib/agensec/seed` on the host. Keep it outside Git. To change the API token later, run:
 
 ```sh

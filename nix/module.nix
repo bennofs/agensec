@@ -102,7 +102,7 @@ let
         name = "${baseNameOf name}.age";
       }
     else
-      null;
+      throw "Agensec is missing ${name}.age in agensec.secretsDir. Run agensec update and add the encrypted file to your Nix configuration source.";
 
   secretType =
     collection:
