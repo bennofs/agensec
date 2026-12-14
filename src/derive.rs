@@ -249,7 +249,7 @@ pub fn generate(
         Ok(bytes)
     };
     let mut public_key = None;
-    let mut bytes = match generator {
+    let bytes = match generator {
         Generator::Prompt {} => anyhow::bail!("prompt secrets cannot be derived"),
         Generator::Ed25519(options) => {
             return ssh(
@@ -296,7 +296,7 @@ pub fn generate(
         Generator::Password(options) => {
             let mut stream = stream("password", options.generation)?;
             let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-            let mut bytes = Zeroizing::new(Vec::with_capacity(options.length + 1));
+            let mut bytes = Zeroizing::new(Vec::with_capacity(options.length));
             while bytes.len() < options.length {
                 let mut sample = [0];
                 stream.fill(&mut sample);
@@ -307,9 +307,6 @@ pub fn generate(
             bytes
         }
     };
-    if !matches!(generator, Generator::Bytes(_)) {
-        bytes.push(b'\n');
-    }
     Ok(Material {
         private: bytes,
         public_key,
@@ -359,7 +356,31 @@ mod tests {
         let rotated = derive(r#"{"hex":{"generation":2}}"#)?;
         assert_ne!(initial, rotated);
         let raw = derive(r#"{"bytes":{}}"#)?;
-        assert_ne!(hex::decode(initial.strip_suffix(b"\n").unwrap())?, *raw);
+        assert_ne!(hex::decode(&*initial)?, *raw);
+        Ok(())
+    }
+
+    #[test]
+    fn generated_text_preserves_legacy_values_without_the_added_newline() -> Result<()> {
+        let seed = Seed::read([0; 32].as_slice())?;
+        // Values recorded before removing the appended LF, with that LF omitted.
+        for (kind, expected) in [
+            (
+                "hex",
+                "c3baa9bc4ee3b4b9afa8e78a3e378730496e8dda60744d86d34f6e7446c6b179",
+            ),
+            ("base64", "hIRuli9+4I5YjGGgb7X1TfIpnTc2RCb5QBCpCufNDrU="),
+            ("password", "xh6rv7MYdtOZQM7psqLaoW6yXHNbiidn"),
+            ("x25519-wg", "UOwanPQxGnVskJo92oazM0/YXuXCOMVQsdlfzAapVHg="),
+            (
+                "age",
+                "AGE-SECRET-KEY-PQ-10CKR0MGLM3LZVNEKA2KRU6JQTY78204Q0YJHZY8QJ8ZDJULCA8VS9NY8N3",
+            ),
+        ] {
+            let generator = serde_json::from_value(serde_json::json!({(kind): {}}))?;
+            let material = generate(&seed, host_scope("fixture"), kind, &generator)?;
+            assert_eq!(material.private.as_slice(), expected.as_bytes(), "{kind}");
+        }
         Ok(())
     }
 }

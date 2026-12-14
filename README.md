@@ -23,6 +23,20 @@ Add Agensec as a flake input and include `agensec.nixosModules.default` in your 
 
 Point services at `config.agensec.secrets.<name>.path` to read a secret.
 
+Generated hex, Base64, passwords, WireGuard keys, and age identities are
+installed and exported without an added trailing newline. SSH private keys
+keep their OpenSSH file format. Agensec preserves manually supplied secret
+files byte for byte.
+
+Templates insert UTF-8 secret text verbatim, including any whitespace. The
+same generated password can be embedded in quoted YAML and JSON strings.
+
+```nix
+agensec.templates."database.yaml".content = ''
+  password: "${config.agensec.placeholder.database-password}"
+'';
+```
+
 ### Collections without hosts
 
 Declare a collection in your configuration flake's outputs to manage its secrets
@@ -66,6 +80,10 @@ agensec -i /secure/master.agekey export secrets/host-alpha/seed.age --output /se
 
 NixOS builds fail during evaluation if an installed prompt secret or a derived
 collection secret's encrypted seed is missing from `agensec.secretsDir`.
+
+With the same generator settings, `agensec update` reconciles existing records
+using the same seeds and key material. Activate the host with the updated
+Agensec package to regenerate installed files without the added newline.
 
 On first install, provision the exported seed as the root-only file `/var/lib/agensec/seed` on the host. Keep it outside Git. To change the API token later, run:
 

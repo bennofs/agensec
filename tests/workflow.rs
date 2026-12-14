@@ -348,7 +348,7 @@ fn host_and_collection_lifecycle() {
     assert_eq!(fs::read(&output).unwrap(), different_seed);
 
     let disk_password = ws.admin(&["export", "secrets/host-alpha/seed.age", "luks"]);
-    assert_eq!(disk_password.len(), 49);
+    assert_eq!(disk_password.len(), 48);
     let disk_stage = tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in("/dev/shm")
@@ -639,9 +639,134 @@ fn check_luks_password(dir: &Path, password: &[u8]) {
             "--key-file",
             "-",
         ],
-        password.strip_suffix(b"\n").unwrap(),
+        password,
     );
     run(&["open", "--disable-locks", "--test-passphrase"], password);
+}
+
+#[test]
+fn generated_secrets_render_inside_quoted_yaml_and_json_strings() {
+    let ws = Workspace::new();
+    let admin = age::pq::Identity::generate();
+    fs::write(ws.path("admin"), admin.to_string().expose_secret()).unwrap();
+    let generated = [
+        ("base64", 44),
+        ("hex", 64),
+        ("password", 32),
+        ("x25519-wg", 44),
+    ];
+    let mut generators = json!({"age": {"age": {}}, "manual": {"prompt": {}}});
+    for (kind, _) in generated {
+        generators[kind] = json!({(kind): {}});
+    }
+    let inventory = json!({"version": 1, "hosts": {"alpha": {
+        "hostname": "alpha", "masterRecipients": [admin.to_public().to_string()],
+        "identityName": "age", "secrets": generators, "collections": {}
+    }}, "collections": {}});
+    fs::write(ws.path("inventory.json"), inventory.to_string()).unwrap();
+    let run = |args: &[&str]| {
+        success(
+            ws.command(&["--inventory", "inventory.json", "-i", "admin"])
+                .args(args)
+                .output()
+                .unwrap(),
+        )
+    };
+    run(&["update", "--yes"]);
+    let seed_path = "secrets/host-alpha/seed.age";
+    run(&["export", seed_path, "--output", "private/seed"]);
+
+    let manual = b"  first line\r\nsecond line\t\n\n";
+    let manual_file = ws.path("private/manual");
+    fs::write(&manual_file, manual).unwrap();
+    fs::set_permissions(manual_file, fs::Permissions::from_mode(0o600)).unwrap();
+    let manual_path = "secrets/host-alpha/manual.age";
+    run(&["edit", manual_path, "--from", "private/manual"]);
+
+    let seed_backup = fs::read(ws.path(seed_path)).unwrap();
+    let manual_backup = fs::read(ws.path(manual_path)).unwrap();
+    let vpn_path = ws.path("secrets/host-alpha/x25519-wg.json");
+    let vpn_metadata = fs::read(&vpn_path).unwrap();
+    let vpn_private = run(&["export", seed_path, "x25519-wg"]);
+    run(&["update"]);
+    fs::remove_file(&vpn_path).unwrap();
+    run(&["update", "--yes"]);
+    assert_eq!(fs::read(&vpn_path).unwrap(), vpn_metadata);
+    assert_eq!(fs::read(ws.path(seed_path)).unwrap(), seed_backup);
+    assert_eq!(fs::read(ws.path(manual_path)).unwrap(), manual_backup);
+    assert_eq!(run(&["export", seed_path, "x25519-wg"]), vpn_private);
+    assert_eq!(run(&["export", manual_path]), manual);
+
+    let owner = nix::unistd::User::from_uid(nix::unistd::geteuid())
+        .unwrap()
+        .unwrap()
+        .name;
+    let group = nix::unistd::Group::from_gid(nix::unistd::getegid())
+        .unwrap()
+        .unwrap()
+        .name;
+    let mut secrets = json!({});
+    let mut placeholders = json!({});
+    let mut yaml = String::new();
+    let mut json_values = json!({});
+    for name in generated
+        .into_iter()
+        .map(|(name, _)| name)
+        .chain(["manual"])
+    {
+        secrets[name] = json!({
+            "name": name, "generator": generators[name], "neededForUsers": false,
+            "owner": owner, "group": group, "mode": "0400",
+        });
+        if name == "manual" {
+            secrets[name]["source"] = json!(manual_path);
+        } else {
+            let placeholder = format!("<secret:{name}>");
+            yaml.push_str(&format!("{name}: \"{placeholder}\"\n"));
+            json_values[name] = json!(placeholder);
+            placeholders[name] = json!(placeholder);
+        }
+    }
+    let template = |content, placeholders| {
+        json!({"content": content, "placeholders": placeholders,
+               "owner": owner, "group": group, "mode": "0400"})
+    };
+    let manifest = json!({
+        "hostname": "alpha", "identityName": "age", "identityGenerator": {"age": {}},
+        "seedFile": "private/seed", "runtimeDir": "runtime", "secretsPath": "installed",
+        "usersPath": "early", "keepGenerations": 1, "secrets": secrets,
+        "templates": {
+            "config.yaml": template(yaml, placeholders.clone()),
+            "config.json": template(json_values.to_string(), placeholders),
+            "manual": template("before<manual>after".to_owned(), json!({"manual": "<manual>"})),
+        },
+    });
+    fs::write(ws.path("manifest.json"), manifest.to_string()).unwrap();
+    ws.run(&["activate", "manifest.json"]);
+
+    let mut expected_yaml = String::new();
+    let mut expected_json = json!({});
+    for (name, length) in generated {
+        let value = String::from_utf8(run(&["export", seed_path, name])).unwrap();
+        assert_eq!(value.len(), length, "{name}");
+        assert_eq!(
+            fs::read(ws.path(&format!("installed/{name}"))).unwrap(),
+            value.as_bytes()
+        );
+        expected_yaml.push_str(&format!("{name}: \"{value}\"\n"));
+        expected_json[name] = json!(value);
+    }
+    let rendered = |name| fs::read(ws.path(&format!("installed/rendered/{name}"))).unwrap();
+    assert_eq!(rendered("config.yaml"), expected_yaml.as_bytes());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&rendered("config.json")).unwrap(),
+        expected_json
+    );
+    assert_eq!(fs::read(ws.path("installed/manual")).unwrap(), manual);
+    assert_eq!(
+        rendered("manual"),
+        [b"before".as_slice(), manual, b"after"].concat()
+    );
 }
 
 #[test]

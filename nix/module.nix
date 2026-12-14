@@ -158,6 +158,14 @@ let
               inherit (config) generator;
               inherit relative;
             }
+            # The output format can change independently of the seed and generator options.
+            // lib.optionalAttrs (lib.any (kind: builtins.hasAttr kind config.generator) [
+              "hex"
+              "base64"
+              "password"
+              "x25519-wg"
+              "age"
+            ]) { trailingNewline = false; }
             // lib.optionalAttrs (config.meta ? payloadHash) { inherit (config.meta) payloadHash; }
           )
         );
